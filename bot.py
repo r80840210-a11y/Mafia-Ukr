@@ -24,7 +24,7 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 # ======================== CONFIG ========================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9042290855:AAFNhAG73bPPF85b3nU26NTO7gIa-LCRcEg")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "PASTE_BOT_TOKEN_HERE")
 OWNER_ID = 6624873620
 OWNER_USERNAME = "v1nk_molik"
 DB_PATH = os.getenv("DB_PATH", "mafia.sqlite3")
@@ -352,7 +352,7 @@ async def night_action(c:CallbackQuery):
         await c.answer("Зараз дія недоступна.",show_alert=True); return
     if str(c.from_user.id) in g["night_actions"]:
         await c.answer("Ти вже зробив нічну дію.",show_alert=True); return
-    if target not in [q["uid"] for q in g["players"].values() if q["alive"]:
+    if target not in [q["uid"] for q in g["players"].values() if q["alive"]]:
         await c.answer("Ціль більше не доступна.",show_alert=True); return
     g["night_actions"][str(c.from_user.id)]={"kind":kind,"target":target}
     if p["role"]=="doctor" and target==p["uid"]: p["self_heal_used"]=True

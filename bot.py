@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import random
+import re
 import time
 from collections import Counter
 from contextlib import suppress
@@ -95,6 +96,10 @@ class AdminStates(StatesGroup):
     add_admin = State()
     remove_admin = State()
     broadcast = State()
+    create_promo = State()
+    ban_user = State()
+    unban_user = State()
+    activate_promo = State()
 
 # ======================== DATABASE ========================
 async def db_init():
@@ -109,6 +114,15 @@ async def db_init():
             user_id INTEGER NOT NULL, item TEXT NOT NULL, qty INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(user_id,item))""")
         await db.execute("CREATE TABLE IF NOT EXISTS admins(user_id INTEGER PRIMARY KEY)")
+        await db.execute("""CREATE TABLE IF NOT EXISTS promo_codes(
+            code TEXT PRIMARY KEY, reward INTEGER NOT NULL, max_uses INTEGER NOT NULL,
+            uses INTEGER NOT NULL DEFAULT 0, created_by INTEGER NOT NULL, created_at INTEGER NOT NULL)""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS promo_uses(
+            code TEXT NOT NULL, user_id INTEGER NOT NULL, used_at INTEGER NOT NULL,
+            PRIMARY KEY(code,user_id))""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS bans(
+            user_id INTEGER PRIMARY KEY, banned_until INTEGER, reason TEXT,
+            banned_by INTEGER NOT NULL, created_at INTEGER NOT NULL)""")
         await db.execute("CREATE TABLE IF NOT EXISTS match_log(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, winner TEXT, finished_at INTEGER)")
         await db.execute("INSERT OR IGNORE INTO admins(user_id) VALUES(?)", (OWNER_ID,))
         await db.commit()
@@ -124,6 +138,23 @@ async def user_row(uid):
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("SELECT user_id,username,full_name,balance,games,wins,vip FROM users WHERE user_id=?", (uid,))
         return await cur.fetchone()
+
+async def ban_status(uid):
+    now = int(time.time())
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT banned_until FROM bans WHERE user_id=?", (uid,))
+        row = await cur.fetchone()
+        if not row:
+            return False, None
+        until = row[0]
+        if until is not None and until <= now:
+            await db.execute("DELETE FROM bans WHERE user_id=?", (uid,))
+            await db.commit()
+            return False, None
+        return True, until
+
+async def user_is_banned(uid):
+    return (await ban_status(uid))[0]
 
 async def is_admin(uid):
     if uid == OWNER_ID:
@@ -195,6 +226,8 @@ def shop_kb():
 def admin_kb():
     return kb([
         [("➕ Видати монети","admin:grant"),("➖ Забрати монети","admin:remove")],
+        [("🎟 Створити промокод","admin:promo"),("📋 Історія промокодів","admin:promos")],
+        [("🔨 Забанити гравця","admin:ban"),("🔓 Розбанити гравця","admin:unban")],
         [("➕ Додати адміна","admin:add"),("➖ Видалити адміна","admin:del")],
         [("📊 Статистика","admin:stats"),("📣 Розсилка","admin:broadcast")],
         [("⬅️ Меню","menu:home")]
@@ -204,6 +237,11 @@ def admin_kb():
 @router.message(CommandStart())
 async def start(m: Message):
     await touch_user(m.from_user)
+    banned, until = await ban_status(m.from_user.id)
+    if banned:
+        when = "назавжди" if until is None else time.strftime("%d.%m.%Y %H:%M UTC", time.gmtime(until))
+        await m.answer(f"⛔ Тобі заборонено користуватися ботом до: {when}.")
+        return
     await m.answer("Вітаю! Це бот гри «Мафія». Обери дію:", reply_markup=main_menu())
 
 def lobby_kb(chat_id):
@@ -214,7 +252,7 @@ def lobby_kb(chat_id):
 
 
 def lobby_text(g):
-    names = [p["name"] for p in g["players"].values()]
+    names = [("👑 " if p.get("vip") else "") + p["name"] for p in g["players"].values()]
     roster = "\n".join(f"{i}. {name}" for i, name in enumerate(names, 1)) or "Поки що ніхто не приєднався."
     return (f"🎭 Мафія — реєстрація\n"
             f"👥 Гравців: {len(names)}/{MIN_PLAYERS} мінімум\n\n"
@@ -225,6 +263,9 @@ def lobby_text(g):
 
 @router.message(Command("game"))
 async def create_game(m: Message):
+    if await user_is_banned(m.from_user.id):
+        await m.answer("⛔ Тобі заборонено створювати або брати участь у грі.")
+        return
     if m.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
         await m.answer("Гру можна створити лише в групі. Додай бота до групи та введи /game.")
         return
@@ -244,6 +285,10 @@ async def create_game(m: Message):
 
 @router.callback_query(F.data.startswith("startgame:"))
 async def start_game_now(c: CallbackQuery):
+    if await user_is_banned(c.from_user.id):
+        await c.answer("⛔ Тобі заборонено грати.", show_alert=True)
+        return
+
     chat_id = int(c.data.split(":")[1])
     g = games.get(chat_id)
 
@@ -405,6 +450,9 @@ async def maybe_resolve_night(chat_id):
 
 @router.callback_query(F.data.startswith("join:"))
 async def join_game(c: CallbackQuery):
+    if await user_is_banned(c.from_user.id):
+        await c.answer("⛔ Тобі заборонено брати участь у грі.", show_alert=True)
+        return
     chat_id=int(c.data.split(":")[1])
     g=games.get(chat_id)
     if not g or g["phase"]!="registration":
@@ -434,6 +482,9 @@ def prep_kb(chat_id,uid):
 
 @router.callback_query(F.data.startswith("prep:"))
 async def prep_toggle(c:CallbackQuery):
+    if await user_is_banned(c.from_user.id):
+        await c.answer("⛔ Тобі заборонено грати.", show_alert=True)
+        return
     _,chat,uid,item=c.data.split(":")
     if c.from_user.id!=int(uid): await c.answer("Це меню іншого гравця.",show_alert=True); return
     g=games.get(int(chat))
@@ -447,6 +498,10 @@ async def prep_toggle(c:CallbackQuery):
 
 @router.callback_query(F.data.startswith("prepconfirm:"))
 async def prep_confirm(c:CallbackQuery):
+    if await user_is_banned(c.from_user.id):
+        await c.answer("⛔ Тобі заборонено грати.", show_alert=True)
+        return
+
     _,chat,uid=c.data.split(":")
     if c.from_user.id!=int(uid): await c.answer("Це меню іншого гравця.",show_alert=True); return
     await c.answer("Вибір збережено.")
@@ -840,6 +895,9 @@ async def check_win(chat_id):
 # ======================== MENU / SHOP / PROFILE ========================
 @router.callback_query(F.data.startswith("menu:"))
 async def menu(c:CallbackQuery):
+    if await user_is_banned(c.from_user.id):
+        await c.answer("⛔ Тобі заборонено користуватися ботом.", show_alert=True)
+        return
     await touch_user(c.from_user)
     action=c.data.split(":")[1]
     if action=="home":
@@ -867,6 +925,9 @@ async def menu(c:CallbackQuery):
 
 @router.callback_query(F.data.startswith("buy:"))
 async def buy(c:CallbackQuery):
+    if await user_is_banned(c.from_user.id):
+        await c.answer("⛔ Тобі заборонено користуватися ботом.", show_alert=True)
+        return
     item=c.data.split(":")[1]
     if item not in ITEMS: await c.answer("Невідомий товар."); return
     title,price,_=ITEMS[item]
@@ -895,6 +956,27 @@ async def admin_actions(c:CallbackQuery,state:FSMContext):
              "add":(AdminStates.add_admin,"Введи числовий ID нового адміністратора."),
              "del":(AdminStates.remove_admin,"Введи числовий ID адміністратора, якого потрібно видалити."),
              "broadcast":(AdminStates.broadcast,"Надішли текст оголошення одним повідомленням.")}
+    if act=="promos":
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur = await db.execute("SELECT code,reward,max_uses,uses,created_at FROM promo_codes ORDER BY created_at DESC LIMIT 30")
+            promos = await cur.fetchall()
+        if not promos:
+            await c.message.answer("🎟 Промокодів ще немає.", reply_markup=admin_kb())
+        else:
+            lines = []
+            for code,reward,maximum,uses,created in promos:
+                lines.append(f"🎟 {code} — {reward} 🪙 | активацій: {uses}/{maximum}")
+                async with aiosqlite.connect(DB_PATH) as db:
+                    cur = await db.execute("""SELECT u.full_name,u.username,pu.user_id
+                        FROM promo_uses pu LEFT JOIN users u ON u.user_id=pu.user_id
+                        WHERE pu.code=? ORDER BY pu.used_at DESC LIMIT 20""", (code,))
+                    used = await cur.fetchall()
+                for name,username,uid in used:
+                    label = f"@{username}" if username else (name or str(uid))
+                    lines.append(f"   • {label} (ID {uid})")
+            await c.message.answer("📋 Історія промокодів\\n\\n" + "\\n".join(lines), reply_markup=admin_kb())
+        await c.answer()
+        return
     if act=="stats":
         async with aiosqlite.connect(DB_PATH) as db:
             users=(await (await db.execute("SELECT COUNT(*) FROM users")).fetchone())[0]
@@ -915,6 +997,137 @@ async def resolve_user(text):
             return row[0] if row else None
     with suppress(ValueError): return int(text)
     return None
+
+
+def parse_duration(value: str):
+    value = value.strip().lower()
+    if value in {"perm", "permanent", "forever", "назавжди"}:
+        return None
+    match = re.fullmatch(r"(\d+)([hd])", value)
+    if not match or int(match.group(1)) <= 0:
+        return "invalid"
+    return int(time.time()) + int(match.group(1)) * (86400 if match.group(2) == "d" else 3600)
+
+@router.message(AdminStates.create_promo)
+async def admin_create_promo(m: Message, state: FSMContext):
+    if not await is_admin(m.from_user.id):
+        await state.clear()
+        return
+    parts = (m.text or "").split()
+    if len(parts) != 3:
+        await m.answer("Формат: КОД МОНЕТИ КІЛЬКІСТЬ_АКТИВАЦІЙ. Наприклад: START500 500 20")
+        return
+    code = parts[0].upper()
+    try:
+        reward, max_uses = int(parts[1]), int(parts[2])
+    except ValueError:
+        await m.answer("Кількість монет і активацій мають бути числами.")
+        return
+    if not re.fullmatch(r"[A-Z0-9_-]{3,24}", code) or reward <= 0 or max_uses <= 0:
+        await m.answer("Код: 3–24 символи латиницею/цифрами/_/-. Монети й активації мають бути більші за 0.")
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        try:
+            await db.execute("INSERT INTO promo_codes(code,reward,max_uses,created_by,created_at) VALUES(?,?,?,?,?)",
+                             (code,reward,max_uses,m.from_user.id,int(time.time())))
+            await db.commit()
+        except aiosqlite.IntegrityError:
+            await m.answer("Такий промокод уже існує.")
+            return
+    await state.clear()
+    await m.answer(f"✅ Промокод {code} створено: {reward} монет, {max_uses} активацій.", reply_markup=admin_kb())
+
+@router.message(AdminStates.ban_user)
+async def admin_ban_user(m: Message, state: FSMContext):
+    if not await is_admin(m.from_user.id):
+        await state.clear()
+        return
+    parts = (m.text or "").split(maxsplit=1)
+    if len(parts) != 2:
+        await m.answer("Формат: ID або @username та час: 12h, 3d чи perm.")
+        return
+    uid = await resolve_user(parts[0])
+    until = parse_duration(parts[1])
+    if not uid or until == "invalid":
+        await m.answer("Користувача не знайдено або невірний формат часу.")
+        return
+    if uid == OWNER_ID:
+        await m.answer("Власника бота не можна забанити.")
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""INSERT INTO bans(user_id,banned_until,reason,banned_by,created_at)
+            VALUES(?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET
+            banned_until=excluded.banned_until,banned_by=excluded.banned_by,created_at=excluded.created_at""",
+            (uid,until,"Адміністративне блокування",m.from_user.id,int(time.time())))
+        await db.commit()
+    for game in games.values():
+        player = game.get("players", {}).get(str(uid))
+        if player:
+            player["alive"] = False
+    await state.clear()
+    label = "назавжди" if until is None else f"до {time.strftime('%d.%m.%Y %H:%M UTC', time.gmtime(until))}"
+    await m.answer(f"🔨 Гравця {uid} заблоковано {label}.", reply_markup=admin_kb())
+    with suppress(Exception):
+        await bot.send_message(uid, f"⛔ Тебе заблоковано {label}. Ти не зможеш користуватися ботом або брати участь у грі.")
+
+@router.message(AdminStates.unban_user)
+async def admin_unban_user(m: Message, state: FSMContext):
+    if not await is_admin(m.from_user.id):
+        await state.clear()
+        return
+    uid = await resolve_user((m.text or "").strip())
+    if not uid:
+        await m.answer("Введи правильний ID або @username.")
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("DELETE FROM bans WHERE user_id=?", (uid,))
+        removed = cur.rowcount
+        await db.commit()
+    await state.clear()
+    await m.answer("🔓 Бан знято." if removed else "Активного бану немає.", reply_markup=admin_kb())
+    with suppress(Exception):
+        await bot.send_message(uid, "🔓 Тебе розбанили. Тепер ти знову можеш користуватися ботом.")
+
+@router.callback_query(F.data == "promo:activate")
+async def promo_activate_start(c: CallbackQuery, state: FSMContext):
+    if await user_is_banned(c.from_user.id):
+        await c.answer("⛔ Тобі заборонено користуватися ботом.", show_alert=True)
+        return
+    await state.set_state(AdminStates.activate_promo)
+    await c.message.answer("🎟 Введи промокод для активації:")
+    await c.answer()
+
+@router.message(AdminStates.activate_promo)
+async def promo_activate(m: Message, state: FSMContext):
+    if await user_is_banned(m.from_user.id):
+        await state.clear()
+        await m.answer("⛔ Тобі заборонено користуватися ботом.")
+        return
+    code = (m.text or "").strip().upper()
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cur = await db.execute("SELECT reward,max_uses,uses FROM promo_codes WHERE code=?", (code,))
+        promo = await cur.fetchone()
+        if not promo:
+            await db.rollback()
+            await m.answer("❌ Такого промокоду не існує.")
+            return
+        reward,max_uses,uses = promo
+        cur = await db.execute("SELECT 1 FROM promo_uses WHERE code=? AND user_id=?", (code,m.from_user.id))
+        if await cur.fetchone():
+            await db.rollback()
+            await m.answer("❌ Ти вже активував цей промокод.")
+            return
+        if uses >= max_uses:
+            await db.rollback()
+            await m.answer("❌ Ліміт активацій вичерпано.")
+            return
+        await db.execute("INSERT INTO promo_uses(code,user_id,used_at) VALUES(?,?,?)", (code,m.from_user.id,int(time.time())))
+        await db.execute("UPDATE promo_codes SET uses=uses+1 WHERE code=?", (code,))
+        await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (reward,m.from_user.id))
+        await db.commit()
+    await state.clear()
+    await m.answer(f"✅ Промокод активовано! +{reward} 🪙.", reply_markup=main_menu())
 
 @router.message(AdminStates.grant)
 async def admin_grant(m:Message,state:FSMContext):
@@ -970,37 +1183,16 @@ async def admin_broadcast(m:Message,state:FSMContext):
         await asyncio.sleep(0.04)
     await state.clear(); await m.answer(f"Розсилання завершено. Повідомлення надіслано: {sent}/{len(ids)}",reply_markup=admin_kb())
 
-# Повідомлення під час партії можуть писати лише живі учасники.
+# Під час активної гри можуть писати лише живі учасники.
 @router.message(F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}))
 async def moderate_game_chat(m: Message):
-    g = games.get(m.chat.id)
-    if not g or g.get("phase") == "registration" or not m.from_user:
+    game = games.get(m.chat.id)
+    if not game or not m.from_user:
         return
-    player = g["players"].get(str(m.from_user.id))
-    if not player or not player.get("alive", False):
-        # Для видалення чужих повідомлень бот має бути адміністратором групи
-        # з дозволом «Видалення повідомлень».
+    player = game.get("players", {}).get(str(m.from_user.id))
+    if not player or not player.get("alive", False) or await user_is_banned(m.from_user.id):
         with suppress(TelegramBadRequest, TelegramForbiddenError):
             await m.delete()
-
-# ======================== GROUP CHAT: OPEN FOR EVERYONE ========================\n\n# ======================== CHAT MODERATION ========================
-@router.message(F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}))
-async def delete_messages_from_spectators_and_eliminated(message: Message):
-    """Під час гри в групі можуть писати лише живі учасники матчу."""
-    g = games.get(message.chat.id)
-    if not g:
-        return
-    sender = message.from_user
-    if sender is None:
-        return
-    player = g.get("players", {}).get(str(sender.id))
-    if player is None or not player.get("alive", False):
-        try:
-            await message.delete()
-        except (TelegramBadRequest, TelegramForbiddenError):
-            # Боту потрібне право видаляти повідомлення в групі.
-            pass
-
 
 # ======================== WEB HEALTH ========================
 async def health(request):

@@ -18,7 +18,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
-    BotCommand, FSInputFile
+    BotCommand
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
@@ -32,13 +32,12 @@ MIN_PLAYERS = 4
 REGISTRATION_SECONDS = 90
 DISCUSSION_SECONDS = 45
 BALLOT_SECONDS = 45
-WIN_REWARD = 100
-LOSE_REWARD = 25
+WIN_REWARD = 80
+LOSE_REWARD = 0
 
-# GIF-анімації лежать поруч із цим файлом, тому окремо додавати file_id не потрібно.
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-NIGHT_GIF = os.path.join(BASE_DIR, "night_transition.gif")
-MORNING_GIF = os.path.join(BASE_DIR, "morning_transition.gif")
+# Telegram video file_id або пряме посилання на відео задаються в змінних середовища Render.
+NIGHT_VIDEO = os.getenv("NIGHT_VIDEO", "").strip()
+MORNING_VIDEO = os.getenv("MORNING_VIDEO", "").strip()
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("mafia-bot")
@@ -50,19 +49,14 @@ game_tasks: dict[int, asyncio.Task] = {}
 
 
 async def send_phase_message(chat_id: int, phase: str, caption: str):
-    """Надсилає GIF-анімацію з підписом одним повідомленням."""
-    animation_path = NIGHT_GIF if phase == "night" else MORNING_GIF
-    try:
-        if os.path.isfile(animation_path):
-            await bot.send_animation(
-                chat_id=chat_id,
-                animation=FSInputFile(animation_path),
-                caption=caption,
-            )
+    """Надсилає відео з підписом одним повідомленням; без відео — звичайний текст."""
+    video = NIGHT_VIDEO if phase == "night" else MORNING_VIDEO
+    if video:
+        try:
+            await bot.send_video(chat_id=chat_id, video=video, caption=caption)
             return
-        log.warning("Файл анімації не знайдено: %s", animation_path)
-    except Exception as exc:
-        log.warning("Не вдалося надіслати анімацію фази %s: %s", phase, exc)
+        except Exception as exc:
+            log.warning("Не вдалося надіслати відео фази %s: %s", phase, exc)
     await bot.send_message(chat_id, caption)
 
 ITEMS = {
@@ -72,20 +66,27 @@ ITEMS = {
     "vip": ("👑 ВІП", 300, "Постійна позначка ВІП у списку гравців."),
 }
 ROLE_NAMES = {
-    "citizen": "Мирний",
-    "mafia": "Мафія",
-    "don": "Дон",
-    "commissioner": "Комісар",
-    "doctor": "Лікар",
-    "blocker": "Блокувальник",
-    "bodyguard": "Охоронець",
+    "citizen": "Мирний житель", "commissioner": "Комісар", "doctor": "Лікар",
+    "mistress": "Коханка", "sergeant": "Сержант", "bodyguard": "Охоронець",
+    "journalist": "Журналіст", "mafia": "Мафія", "don": "Дон мафії",
     "maniac": "Маніяк",
-    "mayor": "Міський голова",
+}
+ROLE_DESCRIPTIONS = {
+    "citizen": "Команда мирних. Уночі не маєш дії. Удень аналізуй розмови та голосуй за підозрюваних. Перемога разом із мирними, коли мафію та маніяка усунуто.",
+    "commissioner": "Команда мирних. Щоночі перевіряєш одного гравця й дізнаєшся, чи належить він до мафії. Самостійно не атакуєш.",
+    "doctor": "Команда мирних. Щоночі захищаєш одного гравця від однієї нічної атаки. Себе можеш лікувати лише один раз за гру.",
+    "mistress": "Команда мирних. Щоночі обираєш гравця та блокуєш його нічну дію. Якщо заблокувати мафіозі, його голос за нічну ціль не врахується.",
+    "sergeant": "Команда мирних. На початку знаєш, хто Комісар. Поки Комісар живий, не маєш нічної дії. Якщо він вибуває, ти перебираєш його обов’язки й щоночі перевіряєш одного гравця.",
+    "bodyguard": "Команда мирних. Щоночі охороняєш одного гравця. Якщо в нього цілилася мафія або маніяк, атака переходить на тебе. Себе охороняти не можна.",
+    "journalist": "Команда мирних. Щоночі перевіряєш одного гравця й дізнаєшся, до якої команди він належить: мирні, мафія чи одинак. Точна роль не розкривається.",
+    "mafia": "Команда мафії. Щоночі разом з мафією голосуєш за одну ціль. Удень маскуйся під мирного. Перемога, коли мафія за чисельністю не менша за всіх інших живих гравців.",
+    "don": "Голова мафії. Разом із мафією обираєш нічну ціль. Якщо голоси мафії розділилися порівну, твій вибір вирішує, кого атакувати. Перемога разом із мафією.",
+    "maniac": "Одинак. Щоночі обираєш одного гравця для атаки. Перемагаєш, якщо залишаєшся останнім живим гравцем.",
 }
 TEAM = {
-    "citizen": "town", "commissioner": "town", "doctor": "town",
-    "blocker": "town", "bodyguard": "town", "mayor": "town",
-    "mafia": "mafia", "don": "mafia", "maniac": "maniac",
+    "citizen": "town", "commissioner": "town", "doctor": "town", "mistress": "town",
+    "sergeant": "town", "bodyguard": "town", "journalist": "town",
+    "mafia": "mafia", "don": "mafia", "maniac": "solo",
 }
 
 class AdminStates(StatesGroup):
@@ -186,7 +187,10 @@ def main_menu():
     ])
 
 def shop_kb():
-    return kb([[ (f"{ITEMS[k][0]} — {ITEMS[k][1]}🪙","buy:"+k) ] for k in ITEMS])
+    rows = [[InlineKeyboardButton(text=f"{ITEMS[k][0]} — {ITEMS[k][1]}🪙", callback_data="buy:"+k)] for k in ITEMS]
+    rows.append([InlineKeyboardButton(text="💰 Поповнити монети", url=f"https://t.me/{OWNER_USERNAME}")])
+    rows.append([InlineKeyboardButton(text="⬅️ Меню", callback_data="menu:home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 def admin_kb():
     return kb([
@@ -275,17 +279,26 @@ async def begin_match(chat_id):
     g=games.get(chat_id)
     if not g: return
     players=list(g["players"].values())
-    # Role composition scales with lobby; avoid overwhelming small games.
-    n=len(players)
-    roles=["mafia"]
-    if n>=7: roles[0]="don"; roles.append("mafia")
-    if n>=10: roles.append("mafia")
-    if n>=10: roles.append("maniac")
-    specials=["commissioner","doctor","blocker","bodyguard","mayor"]
-    slots=max(0,n-len(roles)-1)  # reserve at least one citizen
-    random.shuffle(specials)
-    roles += specials[:min(slots, len(specials))]
-    roles += ["citizen"]*(n-len(roles))
+    # Ролі додаються поступово, щоб у маленьких кімнатах не було перекосу сил.
+    n = len(players)
+    mafia_count = 1 if n <= 6 else (2 if n <= 10 else 3)
+    roles = ["mafia"] * mafia_count
+    if n >= 8:
+        roles[0] = "don"
+    special = {
+        4: ["doctor"],
+        5: ["commissioner", "doctor"],
+        6: ["commissioner", "doctor", "bodyguard"],
+        7: ["commissioner", "doctor", "mistress"],
+        8: ["commissioner", "doctor", "mistress", "sergeant"],
+        9: ["commissioner", "doctor", "mistress", "sergeant", "bodyguard"],
+        10: ["commissioner", "doctor", "mistress", "sergeant", "bodyguard", "journalist"],
+    }
+    roles += special.get(n, ["commissioner", "doctor", "mistress", "sergeant", "bodyguard", "journalist"][:max(0, n-len(roles)-1)])
+    if n >= 9:
+        roles.append("maniac")
+    roles = roles[:n]
+    roles += ["citizen"] * (n - len(roles))
     random.shuffle(roles)
     # Ролі щоразу випадково розподіляються між усіма учасниками.
     random.shuffle(players)
@@ -293,6 +306,8 @@ async def begin_match(chat_id):
     for p, role in zip(players, roles):
         p["role"] = role
         p["selected"] = p.get("selected", [])
+    commissioner = next((p for p in players if p["role"] == "commissioner"), None)
+    g["commissioner_id"] = commissioner["uid"] if commissioner else None
     # Consume chosen consumables only after game has successfully passed minimum.
     async with aiosqlite.connect(DB_PATH) as db:
         for p in players:
@@ -311,78 +326,80 @@ async def begin_match(chat_id):
     for p in players:
         try:
             role=p["role"]
-            allies=[q["name"] for q in players if q["role"] in ("mafia","don") and q["uid"]!=p["uid"]]
-            txt=f"Твоя роль: **{ROLE_NAMES[role]}**."
-            if role in ("mafia","don"):
-                txt += "\nТвоя команда: "+(", ".join(allies) if allies else "ти єдиний у мафії")
-            await bot.send_message(p["uid"],txt,parse_mode="Markdown")
+            allies=[q["name"] for q in players if TEAM.get(q["role"]) == "mafia" and q["uid"]!=p["uid"]]
+            txt=(f"🎭 ТВОЯ РОЛЬ: {ROLE_NAMES[role]}\n\n"
+                 f"{ROLE_DESCRIPTIONS[role]}")
+            if TEAM.get(role) == "mafia":
+                txt += "\n\n🤝 Твоя команда: "+(", ".join(allies) if allies else "ти єдиний у мафії")
+            if role == "sergeant" and commissioner:
+                txt += f"\n\n🕵️ Твій Комісар: {commissioner['name']}. Якщо він вибуде, ти перебереш його роль."
+            txt += "\n\nУдачі в грі! Не розкривай свою роль іншим."
+            await bot.send_message(p["uid"],txt)
         except TelegramForbiddenError:
             pass
     await night_prompt(chat_id)
 
 NIGHT_ACTIONS = {
-    "mafia": "mafia_kill",
-    "don": "mafia_kill",
-    "commissioner": "check",
-    "doctor": "heal",
-    "blocker": "block",
-    "bodyguard": "guard",
-    "maniac": "maniac",
+    "mafia": "mafia_kill", "don": "mafia_kill", "commissioner": "check",
+    "doctor": "heal", "mistress": "block",
+    "bodyguard": "guard", "journalist": "compare", "maniac": "maniac_kill",
 }
 
 
+def effective_role(p, g):
+    if p["role"] == "sergeant" and g.get("commissioner_id") and not g["players"].get(str(g["commissioner_id"]), {}).get("alive", False):
+        return "commissioner"
+    return p["role"]
+
+
 def required_night_players(g):
-    return {
-        str(p["uid"])
-        for p in g["players"].values()
-        if p["alive"] and p["role"] in NIGHT_ACTIONS
-    }
+    return {str(p["uid"]) for p in g["players"].values()
+            if p["alive"] and effective_role(p, g) in NIGHT_ACTIONS}
 
 
 async def night_prompt(chat_id):
     g = games.get(chat_id)
-    if not g or g["phase"] != "night":
-        return
-
+    if not g or g["phase"] != "night": return
     alive = [p for p in g["players"].values() if p["alive"]]
     for p in alive:
-        kind = NIGHT_ACTIONS.get(p["role"])
-        if not kind:
-            continue
-
-        if p["role"] in ("mafia", "don"):
-            targets = [q for q in alive if q["role"] not in ("mafia", "don")]
+        role = effective_role(p, g)
+        kind = NIGHT_ACTIONS.get(role)
+        if not kind: continue
+        if role in ("mafia", "don"):
+            targets = [q for q in alive if TEAM[q["role"]] != "mafia"]
+        elif role == "doctor" and not p.get("self_heal_used"):
+            targets = alive[:]
         else:
             targets = [q for q in alive if q["uid"] != p["uid"]]
-            if p["role"] == "doctor" and not p.get("self_heal_used"):
-                targets = alive[:]
-
+        if role == "journalist":
+            # Для журналіста бот надсилає дві послідовні добірки.
+            targets = [q for q in alive if q["uid"] != p["uid"]]
         if not targets:
-            # Якщо законної цілі немає, роль автоматично пропускає дію.
             g["night_actions"][str(p["uid"])] = {"kind": kind, "target": 0}
             continue
-
         rows = [[(q["name"], f"night:{chat_id}:{kind}:{q['uid']}")] for q in targets]
+        prompts = {
+            "mafia": "🌙 Мафія, оберіть спільну ціль для нічної атаки:",
+            "don": "🌙 Доне, обери ціль мафії:",
+            "commissioner": "🔎 Комісаре, обери гравця для перевірки:",
+            "sergeant": "🔎 Сержанте, Комісар вибув — обери гравця для перевірки:",
+            "doctor": "🩺 Лікарю, кого захищатимеш цієї ночі?",
+            "mistress": "💃 Коханко, чию нічну дію заблокуєш?",
+            "bodyguard": "🛡 Охоронцю, кого захищатимеш цієї ночі?",
+            "journalist": "📰 Журналісте, обери першого гравця для порівняння:",
+            "maniac": "🔪 Маніяче, обери ціль нічної атаки:",
+        }
         try:
-            await bot.send_message(
-                p["uid"],
-                f"🌙 Нічна дія — {ROLE_NAMES[p['role']]}. Обери гравця:",
-                reply_markup=kb(rows),
-            )
+            await bot.send_message(p["uid"], prompts[role], reply_markup=kb(rows))
         except TelegramForbiddenError:
-            # Учасник уже відкривав бота під час приєднання, але якщо приватні
-            # повідомлення стали недоступними, не зупиняємо всю гру.
             g["night_actions"][str(p["uid"])] = {"kind": kind, "target": 0}
-
     await maybe_resolve_night(chat_id)
 
 
 async def maybe_resolve_night(chat_id):
     g = games.get(chat_id)
-    if not g or g["phase"] != "night":
-        return
-    required = required_night_players(g)
-    if required.issubset(set(g["night_actions"])):
+    if not g or g["phase"] != "night": return
+    if required_night_players(g).issubset(set(g["night_actions"])):
         await resolve_night(chat_id)
 
 
@@ -438,152 +455,101 @@ async def prep_confirm(c:CallbackQuery):
 # ======================== NIGHT RESOLUTION ========================
 @router.callback_query(F.data.startswith("night:"))
 async def night_action(c: CallbackQuery):
-    parts = c.data.split(":")
-    chat_id, kind, target = int(parts[1]), parts[2], int(parts[3])
+    _, chat, kind, target_s = c.data.split(":")
+    chat_id, target = int(chat), int(target_s)
     g = games.get(chat_id)
     p = g and g["players"].get(str(c.from_user.id))
-
     if not g or g["phase"] != "night" or not p or not p["alive"]:
-        await c.answer("Зараз нічна дія недоступна.", show_alert=True)
-        return
-    expected_kind = NIGHT_ACTIONS.get(p["role"])
-    if expected_kind != kind:
-        await c.answer("Ця дія не відповідає твоїй ролі.", show_alert=True)
-        return
+        await c.answer("Нічна дія зараз недоступна.", show_alert=True); return
+    role = effective_role(p, g)
+    if NIGHT_ACTIONS.get(role) != kind:
+        await c.answer("Ця дія не відповідає твоїй ролі.", show_alert=True); return
     if str(c.from_user.id) in g["night_actions"]:
-        await c.answer("Ти вже виконав нічну дію.", show_alert=True)
-        return
-
-    alive_by_id = {q["uid"]: q for q in g["players"].values() if q["alive"]}
-    target_player = alive_by_id.get(target)
+        await c.answer("Ти вже виконав нічну дію.", show_alert=True); return
+    target_player = next((q for q in g["players"].values() if q["uid"] == target and q["alive"]), None)
     if target and not target_player:
-        await c.answer("Цей гравець більше не бере участі в раунді.", show_alert=True)
-        return
-    if target == p["uid"] and p["role"] != "doctor":
-        await c.answer("Не можна обирати самого себе.", show_alert=True)
-        return
-    if p["role"] in ("mafia", "don") and target_player and target_player["role"] in ("mafia", "don"):
-        await c.answer("Мафія не може обирати гравця зі своєї команди.", show_alert=True)
-        return
-
+        await c.answer("Цей гравець уже вибув.", show_alert=True); return
+    if target == p["uid"] and role not in ("doctor",):
+        await c.answer("Не можна обирати самого себе.", show_alert=True); return
+    if role in ("mafia", "don") and target_player and TEAM[target_player["role"]] == "mafia":
+        await c.answer("Не можна атакувати свою команду.", show_alert=True); return
     g["night_actions"][str(c.from_user.id)] = {"kind": kind, "target": target}
-    if p["role"] == "doctor" and target == p["uid"]:
-        p["self_heal_used"] = True
-
+    if role == "doctor" and target == p["uid"]: p["self_heal_used"] = True
     await c.answer("Нічну дію зараховано!")
-    with suppress(Exception):
-        await c.message.edit_text("✅ Твій вибір зараховано. Очікуємо на інших активних гравців.")
+    with suppress(Exception): await c.message.edit_text("✅ Дію зараховано. Очікуємо на інших.")
     await maybe_resolve_night(chat_id)
 
 
 async def resolve_night(chat_id):
     g = games.get(chat_id)
-    if not g or g["phase"] != "night":
-        return
-    required = required_night_players(g)
-    if not required.issubset(set(g["night_actions"])):
-        return
-
+    if not g or g["phase"] != "night": return
+    if not required_night_players(g).issubset(set(g["night_actions"])): return
     g["phase"] = "resolving"
     players = g["players"]
     alive = {p["uid"]: p for p in players.values() if p["alive"]}
-    actions = list(g["night_actions"].items())
+    valid = [(int(uid), a) for uid, a in g["night_actions"].items() if int(uid) in alive and a.get("target")]
+    blocked = {a["target"] for _, a in valid if a["kind"] == "block"}
+    valid = [(uid, a) for uid, a in valid if uid not in blocked or a["kind"] == "block"]
 
-    # Блокувальник скасовує нічну дію обраного гравця.
-    blocked = {
-        action["target"]
-        for uid_s, action in actions
-        if uid_s in players
-        and players[uid_s]["alive"]
-        and players[uid_s]["role"] == "blocker"
-        and action["target"]
-    }
-    valid = [
-        (int(uid), action)
-        for uid, action in actions
-        if int(uid) in alive and int(uid) not in blocked and action["target"]
-    ]
-
-    # Мафія голосує спільно. За нічиєї між цілями атака не відбувається.
     mafia_targets = [a["target"] for _, a in valid if a["kind"] == "mafia_kill"]
     mafia_target = None
     if mafia_targets:
-        counts = Counter(mafia_targets)
-        best = max(counts.values())
-        leaders = [uid for uid, count in counts.items() if count == best]
+        counts = Counter(mafia_targets); high = max(counts.values())
+        leaders = [x for x, n in counts.items() if n == high]
         if len(leaders) == 1:
             mafia_target = leaders[0]
-
-    maniac_targets = [a["target"] for _, a in valid if a["kind"] == "maniac"]
-    heal_targets = {a["target"] for _, a in valid if a["kind"] == "heal"}
-    guard_map = {
-        a["target"]: uid for uid, a in valid
-        if a["kind"] == "guard"
-    }
-
+        else:
+            don_votes = [
+                action["target"] for uid, action in valid
+                if action["kind"] == "mafia_kill"
+                and uid in alive and alive[uid]["role"] == "don"
+                and action["target"] in leaders
+            ]
+            if don_votes:
+                mafia_target = don_votes[-1]
+    solo_targets = [a["target"] for _, a in valid if a["kind"] == "maniac_kill"]
     attacks = []
-    if mafia_target:
-        attacks.append(mafia_target)
-    attacks.extend(maniac_targets)
+    if mafia_target: attacks.append(mafia_target)
+    if solo_targets: attacks.append(solo_targets[0])
 
+    heals = {a["target"] for _, a in valid if a["kind"] == "heal"}
+    guards = {a["target"]: uid for uid, a in valid if a["kind"] == "guard"}
     killed = []
     for target_id in attacks:
-        victim = alive.get(target_id)
-        if not victim or not victim["alive"]:
-            continue
-
-        # Лікар рятує обрану людину.
-        if target_id in heal_targets:
-            continue
-
-        # Охоронець приймає атаку на себе, захищаючи підопічного.
-        guard_id = guard_map.get(target_id)
-        if guard_id and guard_id in alive and alive[guard_id]["alive"]:
-            guard = alive[guard_id]
-            if "armor" in guard.get("selected", []) and not guard.get("armor_used"):
-                guard["armor_used"] = True
-            else:
-                guard["alive"] = False
-                killed.append(guard)
-            continue
-
-        # Одноразовий захист від предмета.
+        victim_id = guards.get(target_id, target_id)
+        victim = alive.get(victim_id)
+        if not victim or victim_id in heals: continue
         if "armor" in victim.get("selected", []) and not victim.get("armor_used"):
-            victim["armor_used"] = True
-            continue
+            victim["armor_used"] = True; continue
+        if victim["alive"]:
+            victim["alive"] = False
+            if victim not in killed: killed.append(victim)
 
-        victim["alive"] = False
-        killed.append(victim)
-
-    # Комісар отримує результат перевірки лише в особистому чаті.
     for uid, action in valid:
         actor = alive.get(uid)
-        if actor and actor["role"] == "commissioner" and action["kind"] == "check":
-            target = players.get(str(action["target"]))
-            if target:
-                result = ROLE_NAMES[target["role"]]
+        if not actor: continue
+        target = players.get(str(action["target"]))
+        if not target: continue
+        if action["kind"] == "check":
+            role = effective_role(actor, g)
+            if role == "sergeant" and g.get("commissioner_id") and not players.get(str(g["commissioner_id"]), {}).get("alive", False): role = "commissioner"
+            if role == "commissioner":
                 if "fake" in target.get("selected", []) and not target.get("fake_used"):
-                    target["fake_used"] = True
-                    result = "Мирний мешканець"
-                with suppress(TelegramForbiddenError):
-                    await bot.send_message(uid, f"🔎 Перевірка: {target['name']} — {result}.")
+                    target["fake_used"] = True; result = "НЕ МАФІЯ (підроблені документи спрацювали)"
+                else: result = "МАФІЯ" if TEAM[target["role"]] == "mafia" else "НЕ МАФІЯ"
+            else:
+                result = "ЦЕ КОМІСАР" if target["role"] == "commissioner" else "ЦЕ НЕ КОМІСАР"
+            with suppress(TelegramForbiddenError): await bot.send_message(uid, f"🔎 Результат перевірки: {target['name']} — {result}.")
+        elif action["kind"] == "compare":
+            # Журналіст отримує категорію команди, але не точну роль.
+            result = "КОМАНДА МАФІЇ" if TEAM[target["role"]] == "mafia" else ("ОДИНАК" if TEAM[target["role"]] == "solo" else "КОМАНДА МИРНИХ")
+            with suppress(TelegramForbiddenError): await bot.send_message(uid, f"📰 Розслідування: {target['name']} належить до категорії: {result}.")
 
     if killed:
-        names = ", ".join(p["name"] for p in killed)
-        verb = "був убитий" if len(killed) == 1 else "були вбиті"
-        await send_phase_message(
-            chat_id, "morning",
-            f"☀️ Ранок! Сьогодні вночі {verb}: {names}."
-        )
+        await send_phase_message(chat_id, "morning", "☀️ Ранок! Уночі вибули: " + ", ".join(p["name"] for p in killed) + ".")
     else:
-        await send_phase_message(
-            chat_id, "morning",
-            "☀️ Ранок! Цієї ночі ніхто не загинув."
-        )
-
-    if await check_win(chat_id):
-        return
-
+        await send_phase_message(chat_id, "morning", "☀️ Ранок! Цієї ночі ніхто не вибув.")
+    if await check_win(chat_id): return
     g["day"] += 1
     await open_vote(chat_id)
 
@@ -637,7 +603,7 @@ async def finish_day_vote(chat_id):
     for uid_s, target in g["votes"].items():
         voter = alive.get(int(uid_s))
         if voter and target in alive and target != voter["uid"]:
-            weighted[target] += 2 if voter["role"] == "mayor" else 1
+            weighted[target] += 1
 
     if not weighted:
         await bot.send_message(chat_id, "Голосування завершилося: кандидата не обрано.")
@@ -812,29 +778,63 @@ async def next_night(chat_id):
 
 # ======================== WIN / ECONOMY ========================
 async def check_win(chat_id):
-    g=games.get(chat_id)
-    if not g: return True
-    alive=[p for p in g["players"].values() if p["alive"]]
-    mafia=sum(p["role"] in ("mafia","don") for p in alive)
-    town=sum(TEAM[p["role"]]=="town" for p in alive)
-    maniac=sum(p["role"]=="maniac" for p in alive)
-    winner=None
-    if not mafia and not maniac: winner="town"
-    elif mafia and mafia>=town+maniac: winner="mafia"
-    elif maniac and len(alive)==1: winner="maniac"
-    if not winner: return False
-    await bot.send_message(chat_id, f"🏆 Гру завершено! Перемогла команда: {'Мирні мешканці' if winner == 'town' else 'Мафія' if winner == 'mafia' else 'Маніяк'}.")
+    g = games.get(chat_id)
+    if not g:
+        return True
+
+    alive = [p for p in g["players"].values() if p["alive"]]
+    mafia = sum(TEAM[p["role"]] == "mafia" for p in alive)
+    town = sum(TEAM[p["role"]] == "town" for p in alive)
+    maniac = sum(TEAM[p["role"]] == "solo" for p in alive)
+
+    winner = None
+    if len(alive) == 1 and maniac == 1:
+        winner = "solo"
+    elif mafia == 0 and maniac == 0:
+        winner = "town"
+    elif mafia > 0 and mafia >= town + maniac:
+        winner = "mafia"
+    if not winner:
+        return False
+
+    winner_names = {"town": "Мирні жителі", "mafia": "Мафія", "solo": "Маніяк"}
+    winner_name = winner_names[winner]
+    role_results = "\n".join(f"• {p['name']} — {ROLE_NAMES[p['role']]}" for p in g["players"].values())
+    await bot.send_message(
+        chat_id,
+        f"🏆 Гру завершено! Перемогли: {winner_name}.\n\n"
+        f"🎭 Ролі гравців:\n{role_results}\n\n"
+        f"🏅 Кожен переможець отримує +{WIN_REWARD} монет. За поразку — 0 монет."
+    )
+
     async with aiosqlite.connect(DB_PATH) as db:
         for p in g["players"].values():
-            won=TEAM[p["role"]]==winner or (winner=="maniac" and p["role"]=="maniac")
-            reward=WIN_REWARD if won else LOSE_REWARD
-            await db.execute("UPDATE users SET balance=balance+?,wins=wins+? WHERE user_id=?",
-                             (reward,1 if won else 0,p["uid"]))
-        await db.execute("INSERT INTO match_log(chat_id,winner,finished_at) VALUES(?,?,?)",(chat_id,winner,int(time.time())))
+            won = TEAM[p["role"]] == winner
+            reward = WIN_REWARD if won else LOSE_REWARD
+            await db.execute(
+                "UPDATE users SET balance=balance+?,wins=wins+? WHERE user_id=?",
+                (reward, 1 if won else 0, p["uid"])
+            )
+        await db.execute(
+            "INSERT INTO match_log(chat_id,winner,finished_at) VALUES(?,?,?)",
+            (chat_id, winner, int(time.time()))
+        )
         await db.commit()
-    games.pop(chat_id,None)
-    task=game_tasks.pop(chat_id,None)
-    if task and task is not asyncio.current_task(): task.cancel()
+
+    for p in g["players"].values():
+        won = TEAM[p["role"]] == winner
+        reward = WIN_REWARD if won else LOSE_REWARD
+        with suppress(Exception):
+            await bot.send_message(
+                p["uid"],
+                f"🏁 Гру завершено! {'Вітаємо, ти переміг!' if won else 'Цього разу твоя команда програла.'}\n"
+                f"Нагорода: +{reward} монет.\nПеревір баланс у профілі."
+            )
+
+    games.pop(chat_id, None)
+    task = game_tasks.pop(chat_id, None)
+    if task and task is not asyncio.current_task():
+        task.cancel()
     return True
 
 # ======================== MENU / SHOP / PROFILE ========================
@@ -851,7 +851,7 @@ async def menu(c:CallbackQuery):
             f"👤 {r[2]}\nID: `{r[0]}`\nБаланс: 🪙 {r[3]}\nІгор: {r[4]}\nПеремог: {r[5]}\nVIP: {'Так' if r[6] else 'Ні'}\n\n🎒 Інвентар: "+(", ".join(f"{k}×{v}" for k,v in inv.items()) or "порожній"),
             parse_mode="Markdown",reply_markup=kb([[("⬅️ Меню","menu:home")]]))
     elif action=="shop":
-        await c.message.edit_text("🛍 Магазин. Натисни предмет, щоб купити:",reply_markup=shop_kb())
+        await c.message.edit_text(f"🛍 Магазин\nОбирай предмет для покупки або натисни «Поповнити монети», щоб написати власнику @{OWNER_USERNAME} в особисті повідомлення.",reply_markup=shop_kb())
     elif action=="inventory":
         inv=await inventory(c.from_user.id)
         r=await user_row(c.from_user.id)
@@ -970,7 +970,39 @@ async def admin_broadcast(m:Message,state:FSMContext):
         await asyncio.sleep(0.04)
     await state.clear(); await m.answer(f"Розсилання завершено. Повідомлення надіслано: {sent}/{len(ids)}",reply_markup=admin_kb())
 
-# ======================== GROUP CHAT: OPEN FOR EVERYONE ========================\n\n# ======================== WEB HEALTH ========================
+# Повідомлення під час партії можуть писати лише живі учасники.
+@router.message(F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}))
+async def moderate_game_chat(m: Message):
+    g = games.get(m.chat.id)
+    if not g or g.get("phase") == "registration" or not m.from_user:
+        return
+    player = g["players"].get(str(m.from_user.id))
+    if not player or not player.get("alive", False):
+        # Для видалення чужих повідомлень бот має бути адміністратором групи
+        # з дозволом «Видалення повідомлень».
+        with suppress(TelegramBadRequest, TelegramForbiddenError):
+            await m.delete()
+
+# ======================== GROUP CHAT: OPEN FOR EVERYONE ========================\n\n# ======================== CHAT MODERATION ========================
+@router.message(F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}))
+async def delete_messages_from_spectators_and_eliminated(message: Message):
+    """Під час гри в групі можуть писати лише живі учасники матчу."""
+    g = games.get(message.chat.id)
+    if not g:
+        return
+    sender = message.from_user
+    if sender is None:
+        return
+    player = g.get("players", {}).get(str(sender.id))
+    if player is None or not player.get("alive", False):
+        try:
+            await message.delete()
+        except (TelegramBadRequest, TelegramForbiddenError):
+            # Боту потрібне право видаляти повідомлення в групі.
+            pass
+
+
+# ======================== WEB HEALTH ========================
 async def health(request):
     return web.Response(text="Бот гри «Мафія» працює",status=200)
 

@@ -18,7 +18,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
-    BotCommand
+    BotCommand, FSInputFile
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
@@ -35,6 +35,11 @@ BALLOT_SECONDS = 45
 WIN_REWARD = 100
 LOSE_REWARD = 25
 
+# GIF-анімації лежать поруч із цим файлом, тому окремо додавати file_id не потрібно.
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+NIGHT_GIF = os.path.join(BASE_DIR, "night_transition.gif")
+MORNING_GIF = os.path.join(BASE_DIR, "morning_transition.gif")
+
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("mafia-bot")
 router = Router()
@@ -42,6 +47,23 @@ bot: Bot | None = None
 dp: Dispatcher | None = None
 games: dict[int, dict] = {}
 game_tasks: dict[int, asyncio.Task] = {}
+
+
+async def send_phase_message(chat_id: int, phase: str, caption: str):
+    """Надсилає GIF-анімацію з підписом одним повідомленням."""
+    animation_path = NIGHT_GIF if phase == "night" else MORNING_GIF
+    try:
+        if os.path.isfile(animation_path):
+            await bot.send_animation(
+                chat_id=chat_id,
+                animation=FSInputFile(animation_path),
+                caption=caption,
+            )
+            return
+        log.warning("Файл анімації не знайдено: %s", animation_path)
+    except Exception as exc:
+        log.warning("Не вдалося надіслати анімацію фази %s: %s", phase, exc)
+    await bot.send_message(chat_id, caption)
 
 ITEMS = {
     "armor": ("🛡 Захист", 150, "Одноразово: поглинає одну нічну атаку."),
@@ -282,7 +304,10 @@ async def begin_match(chat_id):
             await db.execute("UPDATE users SET games=games+1 WHERE user_id=?", (uid,))
         await db.commit()
     g["phase"]="night"; g["day"]=1; g["night_actions"]={}; g["deadline"]=time.time()+60
-    await bot.send_message(chat_id,"🌙 Гру розпочато! Настала ніч. Для нічних дій перевір ролі в особистому чаті з ботом. Груповий чат залишається відкритим.")
+    await send_phase_message(
+        chat_id, "night",
+        "🌙 Гру розпочато! Настала ніч. Для нічних дій перевір ролі в особистому чаті з ботом. Груповий чат залишається відкритим."
+    )
     for p in players:
         try:
             role=p["role"]
@@ -546,9 +571,15 @@ async def resolve_night(chat_id):
     if killed:
         names = ", ".join(p["name"] for p in killed)
         verb = "був убитий" if len(killed) == 1 else "були вбиті"
-        await bot.send_message(chat_id, f"☀️ Ранок! Сьогодні вночі {verb}: {names}.")
+        await send_phase_message(
+            chat_id, "morning",
+            f"☀️ Ранок! Сьогодні вночі {verb}: {names}."
+        )
     else:
-        await bot.send_message(chat_id, "☀️ Ранок! Цієї ночі ніхто не загинув.")
+        await send_phase_message(
+            chat_id, "morning",
+            "☀️ Ранок! Цієї ночі ніхто не загинув."
+        )
 
     if await check_win(chat_id):
         return
@@ -773,7 +804,10 @@ async def next_night(chat_id):
     g=games.get(chat_id)
     if not g: return
     g["phase"]="night"; g["night_actions"]={}
-    await bot.send_message(chat_id,"🌙 Настала ніч! Груповий чат залишається відкритим, а нічні дії виконуються через особисті повідомлення бота.")
+    await send_phase_message(
+        chat_id, "night",
+        "🌙 Настала ніч! Груповий чат залишається відкритим, а нічні дії виконуються через особисті повідомлення бота."
+    )
     await night_prompt(chat_id)
 
 # ======================== WIN / ECONOMY ========================

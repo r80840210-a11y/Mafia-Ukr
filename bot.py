@@ -1,812 +1,700 @@
 
 import asyncio
+import json
+import logging
 import os
 import random
-import logging
+import time
 from collections import Counter
+from contextlib import suppress
 
 import aiosqlite
 from aiohttp import web
-
-from aiogram import Bot, Dispatcher, Router, F
-from aiogram.filters import Command
-from aiogram.types import (
-    Message,
-    CallbackQuery,
-    InlineKeyboardMarkup,
-    InlineKeyboardButton,
-)
-from aiogram.exceptions import TelegramForbiddenError
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.enums import ChatType
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import (
+    Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
+    BotCommand
+)
+from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-
-# ================= CONFIG =================
-
+# ======================== CONFIG ========================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9042290855:AAFNhAG73bPPF85b3nU26NTO7gIa-LCRcEg")
-
 OWNER_ID = 6624873620
-ADMIN_USERNAME = "v1nk_molik"
-
-DB_PATH = "mafia.db"
+OWNER_USERNAME = "v1nk_molik"
+DB_PATH = os.getenv("DB_PATH", "mafia.sqlite3")
 PORT = int(os.getenv("PORT", "8080"))
-
 MIN_PLAYERS = 4
-
+REGISTRATION_SECONDS = 90
+DISCUSSION_SECONDS = 45
+BALLOT_SECONDS = 45
 WIN_REWARD = 100
 LOSE_REWARD = 25
 
-JOIN_TIMEOUT = 60
-DISCUSSION_TIMEOUT = 60
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("mafia-bot")
+router = Router()
+bot: Bot | None = None
+dp: Dispatcher | None = None
+games: dict[int, dict] = {}
+game_tasks: dict[int, asyncio.Task] = {}
 
-SHOP = {
-    "armor": {
-        "name": "🛡️ Бронежилет",
-        "price": 150,
-    },
-    "documents": {
-        "name": "🎭 Фальшиві документи",
-        "price": 120,
-    },
-    "priority": {
-        "name": "🎟️ Пріоритет ролі",
-        "price": 200,
-    },
-    "vip": {
-        "name": "👑 VIP",
-        "price": 300,
-    },
+ITEMS = {
+    "armor": ("🛡 Броня", 150, "Одноразово: поглинає одну нічну атаку."),
+    "fake": ("📄 Фальшиві документи", 120, "Одноразово: перевірка комісара покаже мирного."),
+    "priority": ("🎭 Пріоритет ролі", 200, "Підвищує шанс отримати активну роль у цій грі."),
+    "vip": ("👑 VIP", 300, "Постійний VIP-значок у списку гравців."),
+}
+ROLE_NAMES = {
+    "citizen": "Мирний",
+    "mafia": "Мафія",
+    "don": "Дон",
+    "commissioner": "Комісар",
+    "doctor": "Лікар",
+    "blocker": "Блокер",
+    "bodyguard": "Охоронець",
+    "maniac": "Маніяк",
+    "mayor": "Мер",
+}
+TEAM = {
+    "citizen": "town", "commissioner": "town", "doctor": "town",
+    "blocker": "town", "bodyguard": "town", "mayor": "town",
+    "mafia": "mafia", "don": "mafia", "maniac": "maniac",
 }
 
-logging.basicConfig(level=logging.INFO)
+class AdminStates(StatesGroup):
+    grant = State()
+    remove = State()
+    add_admin = State()
+    remove_admin = State()
+    broadcast = State()
 
-router = Router()
-
-# ================= GAME STATE =================
-
-games = {}
-
-# ================= DATABASE =================
-
-
-async def init_db():
+# ======================== DATABASE ========================
+async def db_init():
     async with aiosqlite.connect(DB_PATH) as db:
-
-        await db.execute("""
-        CREATE TABLE IF NOT EXISTS users (
-            user_id INTEGER PRIMARY KEY,
-            username TEXT,
-            balance INTEGER DEFAULT 0,
-            games INTEGER DEFAULT 0,
-            wins INTEGER DEFAULT 0
-        )
-        """)
-
-        await db.execute("""
-        CREATE TABLE IF NOT EXISTS inventory (
-            user_id INTEGER,
-            item TEXT,
-            amount INTEGER DEFAULT 0,
-            PRIMARY KEY(user_id,item)
-        )
-        """)
-
-        await db.execute("""
-        CREATE TABLE IF NOT EXISTS admins (
-            user_id INTEGER PRIMARY KEY
-        )
-        """)
-
-        await db.execute("""
-        CREATE TABLE IF NOT EXISTS game_stats (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            chat_id INTEGER,
-            winner TEXT,
-            players INTEGER
-        )
-        """)
-
+        await db.execute("PRAGMA journal_mode=WAL")
+        await db.execute("""CREATE TABLE IF NOT EXISTS users(
+            user_id INTEGER PRIMARY KEY, username TEXT, full_name TEXT,
+            balance INTEGER NOT NULL DEFAULT 0, games INTEGER NOT NULL DEFAULT 0,
+            wins INTEGER NOT NULL DEFAULT 0, vip INTEGER NOT NULL DEFAULT 0,
+            registered_at INTEGER NOT NULL)""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS inventory(
+            user_id INTEGER NOT NULL, item TEXT NOT NULL, qty INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(user_id,item))""")
+        await db.execute("CREATE TABLE IF NOT EXISTS admins(user_id INTEGER PRIMARY KEY)")
+        await db.execute("CREATE TABLE IF NOT EXISTS match_log(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, winner TEXT, finished_at INTEGER)")
+        await db.execute("INSERT OR IGNORE INTO admins(user_id) VALUES(?)", (OWNER_ID,))
         await db.commit()
 
-
-async def register_user(user):
+async def touch_user(user):
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("""
-        INSERT INTO users(user_id,username)
-        VALUES(?,?)
-        ON CONFLICT(user_id)
-        DO UPDATE SET username=excluded.username
-        """, (user.id, user.username))
-
+        await db.execute("""INSERT INTO users(user_id,username,full_name,registered_at)
+            VALUES(?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET username=excluded.username,full_name=excluded.full_name""",
+            (user.id, user.username, user.full_name, int(time.time())))
         await db.commit()
 
-
-async def get_balance(user_id):
+async def user_row(uid):
     async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute(
-            "SELECT balance FROM users WHERE user_id=?",
-            (user_id,)
-        )
-        row = await cur.fetchone()
-        return row[0] if row else 0
+        cur = await db.execute("SELECT user_id,username,full_name,balance,games,wins,vip FROM users WHERE user_id=?", (uid,))
+        return await cur.fetchone()
 
-
-async def add_coins(user_id, amount):
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "UPDATE users SET balance=balance+? WHERE user_id=?",
-            (amount, user_id)
-        )
-        await db.commit()
-
-
-async def get_item(user_id, item):
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute(
-            "SELECT amount FROM inventory WHERE user_id=? AND item=?",
-            (user_id, item)
-        )
-        row = await cur.fetchone()
-        return row[0] if row else 0
-
-
-async def add_item(user_id, item, amount=1):
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("""
-        INSERT INTO inventory(user_id,item,amount)
-        VALUES(?,?,?)
-        ON CONFLICT(user_id,item)
-        DO UPDATE SET amount=amount+excluded.amount
-        """, (user_id, item, amount))
-        await db.commit()
-
-
-async def consume_item(user_id, item):
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute(
-            "SELECT amount FROM inventory WHERE user_id=? AND item=?",
-            (user_id, item)
-        )
-
-        row = await cur.fetchone()
-
-        if not row or row[0] <= 0:
-            return False
-
-        await db.execute(
-            "UPDATE inventory SET amount=amount-1 "
-            "WHERE user_id=? AND item=?",
-            (user_id, item)
-        )
-
-        await db.commit()
+async def is_admin(uid):
+    if uid == OWNER_ID:
         return True
-
-
-# ================= HELPERS =================
-
-
-def button(text, data):
-    return InlineKeyboardButton(
-        text=text,
-        callback_data=data
-    )
-
-
-def keyboard(rows):
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-async def is_admin(user_id):
-    if user_id == OWNER_ID:
-        return True
-
     async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute(
-            "SELECT 1 FROM admins WHERE user_id=?",
-            (user_id,)
-        )
+        cur = await db.execute("SELECT 1 FROM admins WHERE user_id=?", (uid,))
         return await cur.fetchone() is not None
 
-
-# ================= START =================
-
-
-@router.message(Command("start"))
-async def start(message: Message):
-    await register_user(message.from_user)
-
-    await message.answer(
-        "🎭 Вітаю у Mafia Bot!\n\n"
-        "/profile — профіль\n"
-        "/shop — магазин\n"
-        "/donate — підтримка\n"
-        "У групі використай /game."
-    )
-
-
-# ================= PROFILE =================
-
-
-@router.message(Command("profile"))
-async def profile(message: Message):
-    await register_user(message.from_user)
-
+async def inv_qty(uid, item):
     async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute(
-            "SELECT balance,games,wins FROM users WHERE user_id=?",
-            (message.from_user.id,)
-        )
+        cur = await db.execute("SELECT qty FROM inventory WHERE user_id=? AND item=?", (uid,item))
         row = await cur.fetchone()
+        return row[0] if row else 0
 
-        cur = await db.execute(
-            "SELECT item,amount FROM inventory WHERE user_id=?",
-            (message.from_user.id,)
-        )
-        items = await cur.fetchall()
-
-    inventory_text = "\n".join(
-        f"{SHOP.get(item, {}).get('name', item)}: {amount}"
-        for item, amount in items if amount > 0
-    ) or "Немає предметів"
-
-    await message.answer(
-        f"👤 Профіль\n\n"
-        f"ID: {message.from_user.id}\n"
-        f"Баланс: {row[0]} 🪙\n"
-        f"Ігор: {row[1]}\n"
-        f"Перемог: {row[2]}\n\n"
-        f"🎒 Інвентар:\n{inventory_text}"
-    )
-
-
-# ================= SHOP =================
-
-
-@router.message(Command("shop"))
-async def shop(message: Message):
-    rows = []
-
-    for item, info in SHOP.items():
-        rows.append([
-            button(
-                f"{info['name']} — {info['price']} 🪙",
-                f"buy:{item}"
-            )
-        ])
-
-    await message.answer(
-        "🛒 Магазин",
-        reply_markup=keyboard(rows)
-    )
-
-
-@router.callback_query(F.data.startswith("buy:"))
-async def buy_item(callback: CallbackQuery):
-    item = callback.data.split(":")[1]
-
-    if item not in SHOP:
-        await callback.answer("Невідомий товар")
-        return
-
-    price = SHOP[item]["price"]
-    balance = await get_balance(callback.from_user.id)
-
-    if balance < price:
-        await callback.answer("Недостатньо монет", show_alert=True)
-        return
-
+async def inventory(uid):
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "UPDATE users SET balance=balance-? WHERE user_id=?",
-            (price, callback.from_user.id)
-        )
+        cur = await db.execute("SELECT item,qty FROM inventory WHERE user_id=? AND qty>0", (uid,))
+        return dict(await cur.fetchall())
+
+async def add_item(uid, item, qty=1):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""INSERT INTO inventory(user_id,item,qty) VALUES(?,?,?)
+            ON CONFLICT(user_id,item) DO UPDATE SET qty=qty+excluded.qty""", (uid,item,qty))
         await db.commit()
 
-    await add_item(callback.from_user.id, item)
+async def consume_item(uid, item, db=None):
+    own = db is None
+    if own:
+        db = await aiosqlite.connect(DB_PATH)
+    cur = await db.execute("SELECT qty FROM inventory WHERE user_id=? AND item=?", (uid,item))
+    row = await cur.fetchone()
+    if not row or row[0] <= 0:
+        if own: await db.close()
+        return False
+    await db.execute("UPDATE inventory SET qty=qty-1 WHERE user_id=? AND item=?", (uid,item))
+    if own: await db.commit(); await db.close()
+    return True
 
-    await callback.answer("Покупка успішна!")
+async def change_balance(uid, amount):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("INSERT OR IGNORE INTO users(user_id,registered_at) VALUES(?,?)", (uid,int(time.time())))
+        cur = await db.execute("SELECT balance FROM users WHERE user_id=?", (uid,))
+        bal = (await cur.fetchone())[0]
+        if amount < 0 and bal < -amount:
+            return False
+        await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (amount,uid))
+        await db.commit()
+        return True
 
-    await callback.message.edit_text(
-        f"Куплено: {SHOP[item]['name']}"
-    )
-
-
-# ================= DONATE =================
-
-
-@router.message(Command("donate"))
-async def donate(message: Message):
-    rows = [
-        [button("100 🪙", "donate:100")],
-        [button("500 🪙", "donate:500")],
-        [button("1000 🪙", "donate:1000")],
-        [button("💳 Написати адміну", "donate:admin")],
-    ]
-
-    await message.answer(
-        "💰 Поповнення балансу\n\n"
-        "Оберіть пакет. Оплата узгоджується з адміністратором.",
-        reply_markup=keyboard(rows)
-    )
-
-
-@router.callback_query(F.data.startswith("donate:"))
-async def donate_callback(callback: CallbackQuery):
-    value = callback.data.split(":")[1]
-
-    if value == "admin":
-        await callback.message.answer(
-            f"Напишіть адміну @{ADMIN_USERNAME}\n"
-            f"Ваш ID: {callback.from_user.id}"
-        )
-    else:
-        await callback.message.answer(
-            f"Пакет {value} монет.\n"
-            f"Для поповнення зверніться до @{ADMIN_USERNAME}.\n"
-            f"Ваш ID: {callback.from_user.id}"
-        )
-
-    await callback.answer()
-
-
-# ================= GAME REGISTRATION =================
-
-
-@router.message(Command("game"))
-async def create_game(message: Message):
-    if message.chat.type == "private":
-        await message.answer("Команда працює у групі.")
-        return
-
-    if message.chat.id in games:
-        await message.answer("Гра вже створена.")
-        return
-
-    games[message.chat.id] = {
-        "players": {},
-        "phase": "registration",
-        "votes": {},
-        "night_actions": {},
-        "roles": {},
-        "alive": set(),
-        "message_id": None,
-    }
-
-    kb = keyboard([
-        [button("➕ Приєднатися", "join")],
-        [button("🎮 Почати гру", "startgame")]
+# ======================== KEYBOARDS ========================
+def kb(rows):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=t, callback_data=d) for t,d in row] for row in rows
     ])
 
-    sent = await message.answer(
-        "🎭 Реєстрація у Mafia!\n"
-        "Гравців: 0\n"
-        "Мінімум: 4",
-        reply_markup=kb
-    )
+def main_menu():
+    return kb([
+        [("👤 Профіль","menu:profile"),("🛍 Магазин","menu:shop")],
+        [("🎒 Інвентар","menu:inventory"),("💝 Підтримати автора","menu:donate")],
+        [("🛠 Адмін-панель","menu:admin")]
+    ])
 
-    games[message.chat.id]["message_id"] = sent.message_id
+def shop_kb():
+    return kb([[ (f"{ITEMS[k][0]} — {ITEMS[k][1]}🪙","buy:"+k) ] for k in ITEMS])
 
+def admin_kb():
+    return kb([
+        [("➕ Видати монети","admin:grant"),("➖ Забрати монети","admin:remove")],
+        [("➕ Додати адміна","admin:add"),("➖ Видалити адміна","admin:del")],
+        [("📊 Статистика","admin:stats"),("📣 Розсилка","admin:broadcast")],
+        [("⬅️ Меню","menu:home")]
+    ])
 
-@router.callback_query(F.data == "join")
-async def join_game(callback: CallbackQuery):
-    chat_id = callback.message.chat.id
+# ======================== USER COMMANDS ========================
+@router.message(CommandStart())
+async def start(m: Message):
+    await touch_user(m.from_user)
+    await m.answer("Привіт! Це Mafia bot. Обери дію:", reply_markup=main_menu())
 
-    if chat_id not in games:
-        await callback.answer("Гру не знайдено")
+@router.message(Command("game"))
+async def create_game(m: Message):
+    if m.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        await m.answer("Створити гру можна в групі. Додай бота до групи та виконай /game.")
         return
-
-    game = games[chat_id]
-
-    if game["phase"] != "registration":
-        await callback.answer("Реєстрацію завершено")
+    if m.chat.id in games:
+        await m.answer("У цьому чаті вже є активна гра.")
         return
-
-    user = callback.from_user
-
-    try:
-        await callback.bot.send_message(
-            user.id,
-            "Ви готові до гри! Ваш приватний чат працює."
-        )
-    except TelegramForbiddenError:
-        await callback.answer(
-            "Спочатку відкрийте бота в ЛС і натисніть /start",
-            show_alert=True
-        )
-        return
-
-    await register_user(user)
-
-    game["players"][user.id] = {
-        "name": user.full_name,
-        "username": user.username,
+    games[m.chat.id] = {
+        "chat_id":m.chat.id, "phase":"registration", "players":{}, "day":0,
+        "created":time.time(), "night_actions":{}, "votes":{}, "final_votes":{},
+        "candidate":None, "deadline":time.time()+REGISTRATION_SECONDS
     }
+    g=games[m.chat.id]
+    await m.answer(f"🎭 Реєстрація в Mafia відкрита на {REGISTRATION_SECONDS} секунд.\n"
+                   f"Мінімум гравців: {MIN_PLAYERS}. Натискай «Приєднатись».",
+                   reply_markup=kb([[("🎮 Приєднатись","join:"+str(m.chat.id))]]))
+    game_tasks[m.chat.id]=asyncio.create_task(registration_timer(m.chat.id))
 
-    names = "\n".join(
-        f"• {p['name']}"
-        for p in game["players"].values()
-    )
+async def registration_timer(chat_id):
+    await asyncio.sleep(REGISTRATION_SECONDS)
+    g=games.get(chat_id)
+    if not g or g["phase"]!="registration": return
+    if len(g["players"])<MIN_PLAYERS:
+        await bot.send_message(chat_id,"❌ Недостатньо гравців. Реєстрацію завершено, гру скасовано.")
+        games.pop(chat_id,None); return
+    await begin_match(chat_id)
 
-    await callback.message.edit_text(
-        f"🎭 Реєстрація\n"
-        f"Гравців: {len(game['players'])}\n\n"
-        f"{names}",
-        reply_markup=keyboard([
-            [button("➕ Приєднатися", "join")],
-            [button("🎮 Почати гру", "startgame")]
-        ])
-    )
-
-    await callback.answer("Ви приєдналися!")
-
-
-# ================= ROLE DISTRIBUTION =================
-
-
-def assign_roles(players):
-    ids = list(players.keys())
-    random.shuffle(ids)
-
-    count = len(ids)
-
-    role_list = [
-        "Мафія",
-        "Дон Мафії",
-        "Комісар",
-        "Лікар",
-    ]
-
-    if count >= 7:
-        role_list.append("Мафія")
-
-    while len(role_list) < count:
-        role_list.append("Мирний житель")
-
-    random.shuffle(role_list)
-
-    return dict(zip(ids, role_list))
-
-
-@router.callback_query(F.data == "startgame")
-async def start_game(callback: CallbackQuery):
-    chat_id = callback.message.chat.id
-
-    if chat_id not in games:
-        await callback.answer("Гру не знайдено")
-        return
-
-    game = games[chat_id]
-
-    if len(game["players"]) < MIN_PLAYERS:
-        await callback.answer(
-            "Потрібно щонайменше 4 гравці",
-            show_alert=True
-        )
-        return
-
-    if game["phase"] != "registration":
-        await callback.answer("Гра вже почалась")
-        return
-
-    game["roles"] = assign_roles(game["players"])
-    game["alive"] = set(game["players"].keys())
-    game["phase"] = "night"
-
-    for user_id, role in game["roles"].items():
+async def begin_match(chat_id):
+    g=games.get(chat_id)
+    if not g: return
+    players=list(g["players"].values())
+    # Role composition scales with lobby; avoid overwhelming small games.
+    n=len(players)
+    roles=["mafia"]
+    if n>=7: roles[0]="don"; roles.append("mafia")
+    if n>=10: roles.append("mafia")
+    if n>=10: roles.append("maniac")
+    specials=["commissioner","doctor","blocker","bodyguard","mayor"]
+    slots=max(0,n-len(roles)-1)  # reserve at least one citizen
+    random.shuffle(specials)
+    roles += specials[:min(slots, len(specials))]
+    roles += ["citizen"]*(n-len(roles))
+    random.shuffle(roles)
+    # Priority consumable slightly improves chance of an active town role if possible.
+    for p in players:
+        p["role"]="citizen"
+        p["selected"] = p.get("selected",[])
+    # assign role slots to priority users first, then shuffle remaining
+    priority_users=[p for p in players if "priority" in p["selected"]]
+    random.shuffle(priority_users)
+    remaining=[p for p in players if p not in priority_users]
+    random.shuffle(remaining)
+    order=priority_users+remaining
+    for p,role in zip(order,roles):
+        p["role"]=role
+    # Consume chosen consumables only after game has successfully passed minimum.
+    async with aiosqlite.connect(DB_PATH) as db:
+        for p in players:
+            uid=p["uid"]
+            for item in p["selected"]:
+                if item=="vip":
+                    continue
+                await consume_item(uid,item,db)
+            await db.execute("UPDATE users SET games=games+1 WHERE user_id=?", (uid,))
+        await db.commit()
+    g["phase"]="night"; g["day"]=1; g["night_actions"]={}; g["deadline"]=time.time()+60
+    await bot.send_message(chat_id,"🌙 Гра почалась! Настала ніч. Усі живі гравці — мовчать у групі.")
+    for p in players:
         try:
-            await callback.bot.send_message(
-                user_id,
-                f"🎭 Ваша роль: {role}\n\n"
-                f"Дотримуйтесь інструкцій під час гри."
-            )
-        except TelegramForbiddenError:
-            await callback.message.answer(
-                f"Гравець {user_id} не отримав роль у ЛС. "
-                "Гру зупинено."
-            )
-            games.pop(chat_id, None)
-            await callback.answer()
-            return
-
-    await callback.message.answer("🌙 Настає ніч!")
-    await callback.answer()
-
-    await begin_night(callback.bot, chat_id)
-
-
-# ================= NIGHT =================
-
-
-async def begin_night(bot, chat_id):
-    game = games.get(chat_id)
-
-    if not game:
-        return
-
-    game["phase"] = "night"
-    game["night_actions"] = {}
-
-    for user_id in game["alive"]:
-        role = game["roles"][user_id]
-
-        targets = [
-            uid for uid in game["alive"]
-            if uid != user_id
-        ]
-
-        if role not in ("Мафія", "Дон Мафії", "Комісар", "Лікар"):
-            continue
-
-        rows = [
-            [button(
-                game["players"][target]["name"],
-                f"night:{target}"
-            )]
-            for target in targets
-        ]
-
-        try:
-            await bot.send_message(
-                user_id,
-                f"🌙 Нічна дія — {role}",
-                reply_markup=keyboard(rows)
-            )
-        except TelegramForbiddenError:
-            logging.warning("Cannot DM player %s", user_id)
-
-
-@router.callback_query(F.data.startswith("night:"))
-async def night_action(callback: CallbackQuery):
-    target = int(callback.data.split(":")[1])
-
-    for chat_id, game in games.items():
-        if callback.from_user.id not in game["alive"]:
-            continue
-
-        if game["phase"] != "night":
-            continue
-
-        game["night_actions"][callback.from_user.id] = target
-
-        await callback.answer("Дію записано")
-        return
-
-    await callback.answer("Активної гри немає")
-
-
-# ================= DAY =================
-
-
-async def begin_day(bot, chat_id):
-    game = games.get(chat_id)
-
-    if not game:
-        return
-
-    mafia_votes = []
-    doctor_target = None
-
-    for user_id, target in game["night_actions"].items():
-        role = game["roles"][user_id]
-
-        if role in ("Мафія", "Дон Мафії"):
-            mafia_votes.append(target)
-
-        elif role == "Лікар":
-            doctor_target = target
-
-    killed = None
-
-    if mafia_votes:
-        killed = Counter(mafia_votes).most_common(1)[0][0]
-
-    if killed == doctor_target:
-        killed = None
-
-    if killed in game["alive"]:
-        game["alive"].remove(killed)
-
-    if killed:
-        name = game["players"][killed]["name"]
-        report = f"☀️ День! Вночі загинув {name}."
-    else:
-        report = "☀️ День! Цієї ночі ніхто не загинув."
-
-    await bot.send_message(chat_id, report)
-
-    await check_winner(bot, chat_id)
-
-    if chat_id not in games:
-        return
-
-    game["phase"] = "day"
-    game["votes"] = {}
-
-    rows = []
-
-    for target in game["alive"]:
-        rows.append([
-            button(
-                game["players"][target]["name"],
-                f"vote:{target}"
-            )
-        ])
-
-    await bot.send_message(
-        chat_id,
-        "🗳️ Голосування! Оберіть гравця:",
-        reply_markup=keyboard(rows)
-    )
-
-
-@router.callback_query(F.data.startswith("vote:"))
-async def vote(callback: CallbackQuery):
-    target = int(callback.data.split(":")[1])
-
-    for chat_id, game in games.items():
-        voter = callback.from_user.id
-
-        if voter not in game["alive"]:
-            continue
-
-        if game["phase"] != "day":
-            continue
-
-        if target not in game["alive"]:
-            await callback.answer("Цей гравець уже вибув")
-            return
-
-        game["votes"][voter] = target
-
-        if len(game["votes"]) >= len(game["alive"]):
-            counts = Counter(game["votes"].values())
-
-            expelled, count = counts.most_common(1)[0]
-
-            game["alive"].discard(expelled)
-
-            await callback.message.answer(
-                f"Голосування завершено.\n"
-                f"Вибув: {game['players'][expelled]['name']}"
-            )
-
-            await check_winner(callback.bot, chat_id)
-
-            if chat_id in games:
-                await begin_night(callback.bot, chat_id)
-
-        await callback.answer("Голос прийнято")
-        return
-
-    await callback.answer("Гру не знайдено")
-
-
-# ================= WIN CONDITION =================
-
-
-async def check_winner(bot, chat_id):
-    game = games.get(chat_id)
-
-    if not game:
-        return
-
-    mafia = {
-        uid for uid in game["alive"]
-        if game["roles"][uid] in ("Мафія", "Дон Мафії")
-    }
-
-    civilians = game["alive"] - mafia
-
-    winner = None
-
-    if not mafia:
-        winner = "Мирні"
-
-    elif len(mafia) >= len(civilians):
-        winner = "Мафія"
-
-    if winner is None:
-        return
-
-    players = list(game["players"].keys())
-
-    for user_id in players:
-        won = (
-            winner == "Мирні"
-            and game["roles"][user_id] not in ("Мафія", "Дон Мафії")
-        ) or (
-            winner == "Мафія"
-            and game["roles"][user_id] in ("Мафія", "Дон Мафії")
-        )
-
-        reward = WIN_REWARD if won else LOSE_REWARD
-
-        await add_coins(user_id, reward)
-
-        async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute(
-                "UPDATE users SET games=games+1,wins=wins+? "
-                "WHERE user_id=?",
-                (1 if won else 0, user_id)
-            )
-            await db.commit()
-
-        try:
-            await bot.send_message(
-                user_id,
-                f"🏆 Гра завершена!\n"
-                f"Перемогли: {winner}\n"
-                f"Нагорода: {reward} 🪙"
-            )
+            role=p["role"]
+            allies=[q["name"] for q in players if q["role"] in ("mafia","don") and q["uid"]!=p["uid"]]
+            txt=f"Твоя роль: **{ROLE_NAMES[role]}**."
+            if role in ("mafia","don"):
+                txt += "\nТвоя команда: "+(", ".join(allies) if allies else "ти один у мафії")
+            await bot.send_message(p["uid"],txt,parse_mode="Markdown")
         except TelegramForbiddenError:
             pass
+    await night_prompt(chat_id)
 
+async def night_prompt(chat_id):
+    g=games.get(chat_id)
+    if not g: return
+    alive=[p for p in g["players"].values() if p["alive"]]
+    for p in alive:
+        role=p["role"]
+        action_roles={
+            "mafia":"mafia_kill","don":"mafia_kill","commissioner":"check",
+            "doctor":"heal","blocker":"block","bodyguard":"guard","maniac":"maniac"
+        }
+        if role not in action_roles: continue
+        targets=[q for q in alive if q["uid"]!=p["uid"]]
+        if role=="doctor" and not p.get("self_heal_used"):
+            targets=alive[:]
+        if role=="mafia" or role=="don":
+            # Mafia members select a shared target; Don/mafia votes are tallied.
+            targets=[q for q in alive if q["role"] not in ("mafia","don")]
+        if not targets: continue
+        rows=[]
+        for q in targets:
+            rows.append([(q["name"],f"night:{chat_id}:{action_roles[role]}:{q['uid']}")])
+        try:
+            await bot.send_message(p["uid"],f"🌙 Нічна дія — {ROLE_NAMES[role]}. Обери ціль:",reply_markup=kb(rows))
+        except TelegramForbiddenError:
+            pass
+    asyncio.create_task(night_timer(chat_id))
+
+async def night_timer(chat_id):
+    await asyncio.sleep(60)
+    g=games.get(chat_id)
+    if g and g["phase"]=="night":
+        await resolve_night(chat_id)
+
+@router.callback_query(F.data.startswith("join:"))
+async def join_game(c: CallbackQuery):
+    chat_id=int(c.data.split(":")[1])
+    g=games.get(chat_id)
+    if not g or g["phase"]!="registration":
+        await c.answer("Реєстрація вже закрита.",show_alert=True); return
+    await touch_user(c.from_user)
+    uid=c.from_user.id
+    if str(uid) in g["players"]:
+        await c.answer("Ти вже в грі."); return
+    try:
+        await bot.send_message(uid,"Ти приєднався до лобі. Вибери предмети на матч:",reply_markup=prep_kb(chat_id,uid))
+    except TelegramForbiddenError:
+        await c.answer("Спочатку відкрий приватний чат із ботом і натисни /start.",show_alert=True); return
+    g["players"][str(uid)]={"uid":uid,"name":c.from_user.full_name,"username":c.from_user.username,
+        "alive":True,"role":"citizen","selected":[],"vip":(await user_row(uid))[6] or 0}
+    await c.answer("Ти в грі!")
+    with suppress(Exception):
+        await c.message.edit_text(f"🎭 Лобі: {len(g['players'])} гравців. Реєстрація триває.")
+
+def prep_kb(chat_id,uid):
+    return kb([
+        [("🛡 Броня","prep:"+str(chat_id)+":"+str(uid)+":armor"),
+         ("📄 Документи","prep:"+str(chat_id)+":"+str(uid)+":fake")],
+        [("🎭 Пріоритет","prep:"+str(chat_id)+":"+str(uid)+":priority")],
+        [("✅ Підтвердити","prepconfirm:"+str(chat_id)+":"+str(uid))]
+    ])
+
+@router.callback_query(F.data.startswith("prep:"))
+async def prep_toggle(c:CallbackQuery):
+    _,chat,uid,item=c.data.split(":")
+    if c.from_user.id!=int(uid): await c.answer("Це меню іншого гравця.",show_alert=True); return
+    g=games.get(int(chat))
+    if not g or str(uid) not in g["players"]: await c.answer("Лобі не знайдено."); return
+    p=g["players"][str(uid)]
+    if item in p["selected"]: p["selected"].remove(item); msg="Предмет знято з вибору."
+    elif await inv_qty(int(uid),item)>p["selected"].count(item): p["selected"].append(item); msg="Предмет вибрано."
+    else: msg="У тебе немає цього предмета в інвентарі."
+    await c.answer(msg)
+    with suppress(Exception): await c.message.edit_reply_markup(reply_markup=prep_kb(int(chat),int(uid)))
+
+@router.callback_query(F.data.startswith("prepconfirm:"))
+async def prep_confirm(c:CallbackQuery):
+    _,chat,uid=c.data.split(":")
+    if c.from_user.id!=int(uid): await c.answer("Це меню іншого гравця.",show_alert=True); return
+    await c.answer("Вибір збережено.")
+    with suppress(Exception): await c.message.edit_text("✅ Предмети вибрано. Дочекайся початку гри.")
+
+# ======================== NIGHT RESOLUTION ========================
+@router.callback_query(F.data.startswith("night:"))
+async def night_action(c:CallbackQuery):
+    parts=c.data.split(":"); chat_id=int(parts[1]); kind=parts[2]; target=int(parts[3])
+    g=games.get(chat_id)
+    p=g and g["players"].get(str(c.from_user.id))
+    if not g or g["phase"]!="night" or not p or not p["alive"]:
+        await c.answer("Зараз дія недоступна.",show_alert=True); return
+    if str(c.from_user.id) in g["night_actions"]:
+        await c.answer("Ти вже зробив нічну дію.",show_alert=True); return
+    if target not in [q["uid"] for q in g["players"].values() if q["alive"]:
+        await c.answer("Ціль більше не доступна.",show_alert=True); return
+    g["night_actions"][str(c.from_user.id)]={"kind":kind,"target":target}
+    if p["role"]=="doctor" and target==p["uid"]: p["self_heal_used"]=True
+    await c.answer("Дію прийнято. Повторно обрати не можна.")
+    with suppress(Exception): await c.message.edit_text("✅ Нічну дію прийнято.")
+
+async def resolve_night(chat_id):
+    g=games.get(chat_id)
+    if not g or g["phase"]!="night": return
+    g["phase"]="resolving"
+    players=g["players"]; alive={p["uid"]:p for p in players.values() if p["alive"]}
+    actions=list(g["night_actions"].items())
+    blocked=set()
+    for uid_s,a in actions:
+        actor=players.get(uid_s)
+        if actor and actor["alive"] and actor["role"]=="blocker":
+            blocked.add(a["target"])
+    valid=[(int(uid),a) for uid,a in actions if int(uid) in alive and int(uid) not in blocked]
+    mafia_targets=[a["target"] for uid,a in valid if a["kind"]=="mafia_kill"]
+    mafia_target=Counter(mafia_targets).most_common(1)[0][0] if mafia_targets else None
+    maniac_targets=[a["target"] for uid,a in valid if a["kind"]=="maniac"]
+    heal_targets={a["target"] for uid,a in valid if a["kind"]=="heal"}
+    guard_targets={a["target"] for uid,a in valid if a["kind"]=="guard"}
+    protected=set(heal_targets)|set(guard_targets)
+    killed=[]
+    for target in ([mafia_target] if mafia_target else [])+maniac_targets:
+        if target in protected: continue
+        victim=alive.get(target)
+        if not victim or not victim["alive"]: continue
+        if "armor" in victim.get("selected",[]) and not victim.get("armor_used"):
+            victim["armor_used"]=True; continue
+        if target in guard_targets:
+            continue
+        victim["alive"]=False; killed.append(victim)
+    # Commissioner checks (results sent privately)
+    for uid,a in valid:
+        actor=alive.get(uid)
+        if actor and actor["role"]=="commissioner" and a["kind"]=="check":
+            target=players.get(str(a["target"]))
+            if target:
+                result=ROLE_NAMES[target["role"]]
+                if "fake" in target.get("selected",[]) and not target.get("fake_used"):
+                    target["fake_used"]=True; result="Мирний"
+                with suppress(TelegramForbiddenError):
+                    await bot.send_message(uid,f"🔎 Перевірка: {target['name']} — {result}.")
+    names=", ".join(x["name"] for x in killed) if killed else "цієї ночі ніхто не загинув"
+    await bot.send_message(chat_id,"☀️ Ранок! "+names+".")
+    if await check_win(chat_id): return
+    g["phase"]="discussion"; g["day"]+=1
+    await bot.send_message(chat_id,f"💬 Обговорення {DISCUSSION_SECONDS} секунд. Живі гравці можуть говорити.")
+    await asyncio.sleep(DISCUSSION_SECONDS)
+    g=games.get(chat_id)
+    if g and g["phase"]=="discussion":
+        await open_vote(chat_id)
+
+# ======================== DAY VOTING ========================
+async def open_vote(chat_id):
+    g=games.get(chat_id)
+    if not g: return
+    g["phase"]="vote"; g["votes"]={}
+    alive=[p for p in g["players"].values() if p["alive"]]
+    for p in alive:
+        rows=[]
+        for q in alive:
+            if q["uid"]==p["uid"]: continue
+            rows.append([(q["name"],f"vote:{chat_id}:{q['uid']}")])
+        rows.append([("Пропустити","vote:"+str(chat_id)+":0")])
+        with suppress(TelegramForbiddenError):
+            await bot.send_message(p["uid"],"🗳️ Приватне голосування: кого висунути?",reply_markup=kb(rows))
+    await bot.send_message(chat_id,"🗳️ Почалося приватне голосування. У групі голосів не буде.")
+    asyncio.create_task(vote_timer(chat_id))
+
+async def vote_timer(chat_id):
+    await asyncio.sleep(BALLOT_SECONDS)
+    g=games.get(chat_id)
+    if not g or g["phase"]!="vote": return
+    counts=Counter(g["votes"].values())
+    counts.pop(0,None)
+    if not counts:
+        await bot.send_message(chat_id,"Голосування завершилося без кандидата.")
+        await next_night(chat_id); return
+    top=counts.most_common()
+    maxv=top[0][1]
+    leaders=[uid for uid,v in top if v==maxv]
+    if len(leaders)!=1:
+        await bot.send_message(chat_id,"Нічия у висуванні — нікого не висуваємо.")
+        await next_night(chat_id); return
+    g["candidate"]=int(leaders[0]); g["phase"]="referendum"; g["final_votes"]={}
+    cand=g["players"].get(str(g["candidate"]))
+    await bot.send_message(chat_id,f"📣 Кандидат на вигнання: {cand['name'] if cand else 'гравець'}. Відкрито приватний референдум.")
+    for p in g["players"].values():
+        if not p["alive"]: continue
+        with suppress(TelegramForbiddenError):
+            await bot.send_message(p["uid"],f"Вигнати {cand['name']}?",reply_markup=kb([
+                [("👍 Так, вигнати",f"refer:{chat_id}:yes"),("👎 Ні, залишити",f"refer:{chat_id}:no")]
+            ]))
+    asyncio.create_task(referendum_timer(chat_id))
+
+@router.callback_query(F.data.startswith("vote:"))
+async def vote(c:CallbackQuery):
+    _,chat,target=c.data.split(":"); chat_id=int(chat); uid=c.from_user.id
+    g=games.get(chat_id); p=g and g["players"].get(str(uid))
+    if not g or g["phase"]!="vote" or not p or not p["alive"]:
+        await c.answer("Голосування недоступне.",show_alert=True); return
+    if str(uid) in g["votes"]: await c.answer("Ти вже проголосував.",show_alert=True); return
+    g["votes"][str(uid)]=int(target)
+    await c.answer("Голос прийнято.")
+    with suppress(Exception): await c.message.edit_text("✅ Голос зафіксовано.")
+
+async def referendum_timer(chat_id):
+    await asyncio.sleep(BALLOT_SECONDS)
+    g=games.get(chat_id)
+    if not g or g["phase"]!="referendum": return
+    yes=sum(v=="yes" for v in g["final_votes"].values())
+    no=sum(v=="no" for v in g["final_votes"].values())
+    cand=g["players"].get(str(g["candidate"]))
+    if cand and yes>no:
+        cand["alive"]=False
+        await bot.send_message(chat_id,f"🚪 {cand['name']} вигнаний. Його роль: {ROLE_NAMES[cand['role']]}.")
+    else:
+        await bot.send_message(chat_id,"🗳️ Референдум: кандидат залишається (нічию трактуємо як «не вигнати»).")
+    if await check_win(chat_id): return
+    await next_night(chat_id)
+
+@router.callback_query(F.data.startswith("refer:"))
+async def referendum(c:CallbackQuery):
+    _,chat,choice=c.data.split(":"); chat_id=int(chat); uid=c.from_user.id
+    g=games.get(chat_id); p=g and g["players"].get(str(uid))
+    if not g or g["phase"]!="referendum" or not p or not p["alive"]:
+        await c.answer("Референдум недоступний.",show_alert=True); return
+    if str(uid) in g["final_votes"]: await c.answer("Ти вже проголосував.",show_alert=True); return
+    g["final_votes"][str(uid)]=choice
+    await c.answer("Голос зафіксовано.")
+    with suppress(Exception): await c.message.edit_text("✅ Твій голос зафіксовано.")
+
+async def next_night(chat_id):
+    g=games.get(chat_id)
+    if not g: return
+    g["phase"]="night"; g["night_actions"]={}
+    await bot.send_message(chat_id,"🌙 Настала ніч. Група має бути тихою.")
+    await night_prompt(chat_id)
+
+# ======================== WIN / ECONOMY ========================
+async def check_win(chat_id):
+    g=games.get(chat_id)
+    if not g: return True
+    alive=[p for p in g["players"].values() if p["alive"]]
+    mafia=sum(p["role"] in ("mafia","don") for p in alive)
+    town=sum(TEAM[p["role"]]=="town" for p in alive)
+    maniac=sum(p["role"]=="maniac" for p in alive)
+    winner=None
+    if not mafia and not maniac: winner="town"
+    elif mafia and mafia>=town+maniac: winner="mafia"
+    elif maniac and len(alive)==1: winner="maniac"
+    if not winner: return False
+    await bot.send_message(chat_id, f"🏆 Гру завершено! Перемогла сторона: {winner.upper()}.")
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "INSERT INTO game_stats(chat_id,winner,players) "
-            "VALUES(?,?,?)",
-            (chat_id, winner, len(players))
-        )
+        for p in g["players"].values():
+            won=TEAM[p["role"]]==winner or (winner=="maniac" and p["role"]=="maniac")
+            reward=WIN_REWARD if won else LOSE_REWARD
+            await db.execute("UPDATE users SET balance=balance+?,wins=wins+? WHERE user_id=?",
+                             (reward,1 if won else 0,p["uid"]))
+        await db.execute("INSERT INTO match_log(chat_id,winner,finished_at) VALUES(?,?,?)",(chat_id,winner,int(time.time())))
         await db.commit()
+    games.pop(chat_id,None)
+    task=game_tasks.pop(chat_id,None)
+    if task and task is not asyncio.current_task(): task.cancel()
+    return True
 
-    await bot.send_message(
-        chat_id,
-        f"🏆 Перемогла команда: {winner}!"
-    )
+# ======================== MENU / SHOP / PROFILE ========================
+@router.callback_query(F.data.startswith("menu:"))
+async def menu(c:CallbackQuery):
+    await touch_user(c.from_user)
+    action=c.data.split(":")[1]
+    if action=="home":
+        await c.message.edit_text("Головне меню:",reply_markup=main_menu())
+    elif action=="profile":
+        r=await user_row(c.from_user.id)
+        inv=await inventory(c.from_user.id)
+        await c.message.edit_text(
+            f"👤 {r[2]}\nID: `{r[0]}`\nБаланс: 🪙 {r[3]}\nІгор: {r[4]}\nПеремог: {r[5]}\nVIP: {'Так' if r[6] else 'Ні'}\n\n🎒 Інвентар: "+(", ".join(f"{k}×{v}" for k,v in inv.items()) or "порожній"),
+            parse_mode="Markdown",reply_markup=kb([[("⬅️ Меню","menu:home")]]))
+    elif action=="shop":
+        await c.message.edit_text("🛍 Магазин. Натисни предмет, щоб купити:",reply_markup=shop_kb())
+    elif action=="inventory":
+        inv=await inventory(c.from_user.id)
+        r=await user_row(c.from_user.id)
+        await c.message.edit_text("🎒 Інвентар:\n"+("\n".join(f"{ITEMS[k][0]} ×{v}" for k,v in inv.items()) if inv else "Порожньо")+
+                                  f"\n\nVIP: {'активний' if r[6] else 'немає'}",reply_markup=kb([[("⬅️ Меню","menu:home")]]))
+    elif action=="donate":
+        await c.message.edit_text(f"💝 Підтримка автора\nТвій Telegram ID: {c.from_user.id}\nЗв'язок: @{OWNER_USERNAME}\nhttps://t.me/{OWNER_USERNAME}",reply_markup=kb([[("⬅️ Меню","menu:home")]]))
+    elif action=="admin":
+        if not await is_admin(c.from_user.id):
+            await c.answer("Немає доступу.",show_alert=True); return
+        await c.message.edit_text("🛠 Адмін-панель",reply_markup=admin_kb())
+    await c.answer()
 
-    games.pop(chat_id, None)
+@router.callback_query(F.data.startswith("buy:"))
+async def buy(c:CallbackQuery):
+    item=c.data.split(":")[1]
+    if item not in ITEMS: await c.answer("Невідомий предмет."); return
+    title,price,_=ITEMS[item]
+    r=await user_row(c.from_user.id)
+    if r[3]<price: await c.answer("Недостатньо монет.",show_alert=True); return
+    if item=="vip" and r[6]:
+        await c.answer("VIP уже активний.",show_alert=True); return
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET balance=balance-? WHERE user_id=?",(price,c.from_user.id))
+        if item=="vip":
+            await db.execute("UPDATE users SET vip=1 WHERE user_id=?",(c.from_user.id,))
+        else:
+            await db.execute("INSERT INTO inventory(user_id,item,qty) VALUES(?,?,1) ON CONFLICT(user_id,item) DO UPDATE SET qty=qty+1",(c.from_user.id,item))
+        await db.commit()
+    await c.answer("Покупка успішна!")
+    with suppress(Exception): await c.message.edit_text(f"✅ Куплено: {title}.",reply_markup=kb([[("⬅️ Магазин","menu:shop")],[("⬅️ Меню","menu:home")]]))
 
+# ======================== ADMIN ========================
+@router.callback_query(F.data.startswith("admin:"))
+async def admin_actions(c:CallbackQuery,state:FSMContext):
+    if not await is_admin(c.from_user.id):
+        await c.answer("Немає доступу.",show_alert=True); return
+    act=c.data.split(":")[1]
+    mapping={"grant":(AdminStates.grant,"Введи ID або @username та суму, наприклад: 123456 500"),
+             "remove":(AdminStates.remove,"Введи ID або @username та суму, наприклад: 123456 100"),
+             "add":(AdminStates.add_admin,"Введи Telegram ID нового адміністратора."),
+             "del":(AdminStates.remove_admin,"Введи Telegram ID адміністратора для видалення."),
+             "broadcast":(AdminStates.broadcast,"Надішли текст розсилки одним повідомленням.")}
+    if act=="stats":
+        async with aiosqlite.connect(DB_PATH) as db:
+            users=(await (await db.execute("SELECT COUNT(*) FROM users")).fetchone())[0]
+            coins=(await (await db.execute("SELECT COALESCE(SUM(balance),0) FROM users")).fetchone())[0]
+            matches=(await (await db.execute("SELECT COUNT(*) FROM match_log")).fetchone())[0]
+        await c.message.answer(f"📊 Користувачів: {users}\nМонет в обігу: {coins}\nЗавершених ігор: {matches}")
+        await c.answer(); return
+    st,msg=mapping[act]; await state.set_state(st)
+    await c.message.answer(msg); await c.answer()
 
-# ================= HTTP SERVER =================
+async def resolve_user(text):
+    text=text.strip()
+    if text.startswith("@"):
+        uname=text[1:].lower()
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur=await db.execute("SELECT user_id FROM users WHERE lower(username)=?",(uname,))
+            row=await cur.fetchone()
+            return row[0] if row else None
+    with suppress(ValueError): return int(text)
+    return None
 
+@router.message(AdminStates.grant)
+async def admin_grant(m:Message,state:FSMContext):
+    if not await is_admin(m.from_user.id): await state.clear(); return
+    parts=m.text.split()
+    if len(parts)!=2: await m.answer("Формат: ID/@username сума"); return
+    uid=await resolve_user(parts[0])
+    with suppress(ValueError): amount=int(parts[1])
+    if not uid or 'amount' not in locals() or amount<=0: await m.answer("Невірні дані."); return
+    await change_balance(uid,amount); await state.clear(); await m.answer("Монети видано.",reply_markup=admin_kb())
+    with suppress(Exception): await bot.send_message(uid,f"Адміністратор нарахував тобі {amount} монет.")
 
+@router.message(AdminStates.remove)
+async def admin_remove(m:Message,state:FSMContext):
+    if not await is_admin(m.from_user.id): await state.clear(); return
+    parts=m.text.split()
+    if len(parts)!=2: await m.answer("Формат: ID/@username сума"); return
+    uid=await resolve_user(parts[0])
+    try: amount=int(parts[1])
+    except ValueError: amount=0
+    if not uid or amount<=0 or not await change_balance(uid,-amount): await m.answer("Не знайдено користувача або недостатньо монет."); return
+    await state.clear(); await m.answer("Монети забрано.",reply_markup=admin_kb())
+    with suppress(Exception): await bot.send_message(uid,f"Адміністратор списав {amount} монет.")
+
+@router.message(AdminStates.add_admin)
+async def admin_add(m:Message,state:FSMContext):
+    if not await is_admin(m.from_user.id): await state.clear(); return
+    try: uid=int(m.text.strip())
+    except ValueError: await m.answer("Потрібен числовий Telegram ID."); return
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("INSERT OR IGNORE INTO admins(user_id) VALUES(?)",(uid,)); await db.commit()
+    await state.clear(); await m.answer("Адміністратора додано.",reply_markup=admin_kb())
+
+@router.message(AdminStates.remove_admin)
+async def admin_del(m:Message,state:FSMContext):
+    if not await is_admin(m.from_user.id): await state.clear(); return
+    try: uid=int(m.text.strip())
+    except ValueError: await m.answer("Потрібен числовий Telegram ID."); return
+    if uid==OWNER_ID: await m.answer("Власника видалити не можна."); return
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM admins WHERE user_id=?",(uid,)); await db.commit()
+    await state.clear(); await m.answer("Адміністратора видалено.",reply_markup=admin_kb())
+
+@router.message(AdminStates.broadcast)
+async def admin_broadcast(m:Message,state:FSMContext):
+    if not await is_admin(m.from_user.id): await state.clear(); return
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur=await db.execute("SELECT user_id FROM users"); ids=[r[0] for r in await cur.fetchall()]
+    sent=0
+    for uid in ids:
+        try: await bot.send_message(uid,m.text); sent+=1
+        except (TelegramForbiddenError,TelegramBadRequest): pass
+        await asyncio.sleep(0.04)
+    await state.clear(); await m.answer(f"Розсилку завершено. Надіслано: {sent}/{len(ids)}",reply_markup=admin_kb())
+
+# ======================== GROUP SILENCE ========================
+@router.message(F.chat.type.in_({ChatType.GROUP,ChatType.SUPERGROUP}))
+async def group_moderation(m:Message):
+    g=games.get(m.chat.id)
+    if not g or g["phase"]=="registration": return
+    uid=m.from_user.id if m.from_user else None
+    p=g["players"].get(str(uid)) if uid else None
+    allowed=(p is not None and p["alive"] and g["phase"]=="discussion")
+    if not allowed:
+        try:
+            await m.delete()
+        except (TelegramForbiddenError,TelegramBadRequest):
+            pass
+
+# ======================== WEB HEALTH ========================
 async def health(request):
-    return web.Response(
-        text="OK",
-        status=200
-    )
+    return web.Response(text="Mafia bot is alive",status=200)
 
-
-async def start_http_server():
-    app = web.Application()
-    app.router.add_get("/", health)
-    app.router.add_get("/health", health)
-
-    runner = web.AppRunner(app)
+async def run_web():
+    app=web.Application()
+    app.router.add_get("/",health)
+    app.router.add_get("/health",health)
+    runner=web.AppRunner(app)
     await runner.setup()
-
-    site = web.TCPSite(
-        runner,
-        "0.0.0.0",
-        PORT
-    )
-
+    site=web.TCPSite(runner,"0.0.0.0",PORT)
     await site.start()
-
-    logging.info("HTTP server running on port %s", PORT)
-
-
-# ================= MAIN =================
-
+    log.info("Health server listening on %s",PORT)
+    await asyncio.Event().wait()
 
 async def main():
-    if not BOT_TOKEN:
-        raise RuntimeError(
-            "BOT_TOKEN environment variable is missing"
-        )
-
-    await init_db()
-
-    bot = Bot(BOT_TOKEN)
-    dp = Dispatcher(storage=MemoryStorage())
-
+    global bot,dp
+    if not BOT_TOKEN or BOT_TOKEN=="PASTE_BOT_TOKEN_HERE":
+        raise RuntimeError("Set BOT_TOKEN environment variable to your Telegram bot token.")
+    await db_init()
+    bot=Bot(BOT_TOKEN)
+    dp=Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
+    await bot.set_my_commands([BotCommand(command="start",description="Відкрити меню"),
+                              BotCommand(command="game",description="Створити гру в групі")])
+    await asyncio.gather(run_web(),dp.start_polling(bot,allowed_updates=dp.resolve_used_update_types()))
 
-    await asyncio.gather(
-        start_http_server(),
-        dp.start_polling(bot)
-    )
-
-
-if __name__ == "__main__":
+if __name__=="__main__":
     asyncio.run(main())

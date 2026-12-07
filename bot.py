@@ -181,6 +181,19 @@ async def start(m: Message):
     await touch_user(m.from_user)
     await m.answer("Привіт! Це Mafia bot. Обери дію:", reply_markup=main_menu())
 
+def lobby_kb(chat_id):
+    return kb([[ ("🎮 Приєднатись", f"join:{chat_id}") ]])
+
+
+def lobby_text(g):
+    names = [p["name"] for p in g["players"].values()]
+    roster = "\n".join(f"{i}. {name}" for i, name in enumerate(names, 1)) or "Поки що ніхто не приєднався."
+    return (f"🎭 Mafia — реєстрація\n"
+            f"👥 Гравців: {len(names)}/{MIN_PLAYERS} мінімум\n\n"
+            f"🟢 У лобі:\n{roster}\n\n"
+            f"⏳ Реєстрація триває {REGISTRATION_SECONDS} секунд. Натискай «Приєднатись».")
+
+
 @router.message(Command("game"))
 async def create_game(m: Message):
     if m.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
@@ -195,9 +208,8 @@ async def create_game(m: Message):
         "candidate":None, "deadline":time.time()+REGISTRATION_SECONDS
     }
     g=games[m.chat.id]
-    await m.answer(f"🎭 Реєстрація в Mafia відкрита на {REGISTRATION_SECONDS} секунд.\n"
-                   f"Мінімум гравців: {MIN_PLAYERS}. Натискай «Приєднатись».",
-                   reply_markup=kb([[("🎮 Приєднатись","join:"+str(m.chat.id))]]))
+    lobby_msg = await m.answer(lobby_text(g), reply_markup=lobby_kb(m.chat.id))
+    g["lobby_message_id"] = lobby_msg.message_id
     game_tasks[m.chat.id]=asyncio.create_task(registration_timer(m.chat.id))
 
 async def registration_timer(chat_id):
@@ -310,9 +322,10 @@ async def join_game(c: CallbackQuery):
         await c.answer("Спочатку відкрий приватний чат із ботом і натисни /start.",show_alert=True); return
     g["players"][str(uid)]={"uid":uid,"name":c.from_user.full_name,"username":c.from_user.username,
         "alive":True,"role":"citizen","selected":[],"vip":(await user_row(uid))[6] or 0}
-    await c.answer("Ти в грі!")
-    with suppress(Exception):
-        await c.message.edit_text(f"🎭 Лобі: {len(g['players'])} гравців. Реєстрація триває.")
+    await c.answer("Ти приєднався до лобі!")
+    # Update the lobby roster but keep the Join button available to everyone.
+    with suppress(TelegramBadRequest):
+        await c.message.edit_text(lobby_text(g), reply_markup=lobby_kb(chat_id))
 
 def prep_kb(chat_id,uid):
     return kb([

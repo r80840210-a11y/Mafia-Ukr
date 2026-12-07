@@ -181,7 +181,10 @@ async def start(m: Message):
     await m.answer("Вітаю! Це бот гри «Мафія». Обери дію:", reply_markup=main_menu())
 
 def lobby_kb(chat_id):
-    return kb([[ ("🎮 Приєднатися", f"join:{chat_id}") ]])
+    return kb([
+        [("🎮 Приєднатися", f"join:{chat_id}")],
+        [("▶️ Розпочати гру", f"startgame:{chat_id}")],
+    ])
 
 
 def lobby_text(g):
@@ -190,7 +193,8 @@ def lobby_text(g):
     return (f"🎭 Мафія — реєстрація\n"
             f"👥 Гравців: {len(names)}/{MIN_PLAYERS} мінімум\n\n"
             f"🟢 У лобі:\n{roster}\n\n"
-            f"⏳ Реєстрація триває {REGISTRATION_SECONDS} секунд. Натискай «Приєднатись».")
+            f"⏳ Реєстрація триває {REGISTRATION_SECONDS} секунд. Натискай «Приєднатися».\n"
+            "▶️ Творець кімнати може розпочати гру кнопкою нижче, коли набереться мінімум гравців.")
 
 
 @router.message(Command("game"))
@@ -202,7 +206,7 @@ async def create_game(m: Message):
         await m.answer("У цьому чаті вже є активна гра.")
         return
     games[m.chat.id] = {
-        "chat_id":m.chat.id, "phase":"registration", "players":{}, "day":0,
+        "chat_id":m.chat.id, "creator_id":m.from_user.id, "phase":"registration", "players":{}, "day":0,
         "created":time.time(), "night_actions":{}, "votes":{}, "final_votes":{},
         "candidate":None, "deadline":time.time()+REGISTRATION_SECONDS
     }
@@ -210,6 +214,31 @@ async def create_game(m: Message):
     lobby_msg = await m.answer(lobby_text(g), reply_markup=lobby_kb(m.chat.id))
     g["lobby_message_id"] = lobby_msg.message_id
     game_tasks[m.chat.id]=asyncio.create_task(registration_timer(m.chat.id))
+
+
+@router.callback_query(F.data.startswith("startgame:"))
+async def start_game_now(c: CallbackQuery):
+    chat_id = int(c.data.split(":")[1])
+    g = games.get(chat_id)
+
+    if not g or g["phase"] != "registration":
+        await c.answer("Ця кімната вже не очікує гравців.", show_alert=True)
+        return
+
+    if c.from_user.id != g.get("creator_id"):
+        await c.answer("Розпочати гру може лише той, хто створив кімнату.", show_alert=True)
+        return
+
+    if len(g["players"]) < MIN_PLAYERS:
+        await c.answer(f"Потрібно щонайменше {MIN_PLAYERS} гравці.", show_alert=True)
+        return
+
+    task = game_tasks.pop(chat_id, None)
+    if task and task is not asyncio.current_task():
+        task.cancel()
+
+    await c.answer("Гру розпочато!")
+    await begin_match(chat_id)
 
 async def registration_timer(chat_id):
     await asyncio.sleep(REGISTRATION_SECONDS)
@@ -524,16 +553,8 @@ async def resolve_night(chat_id):
     if await check_win(chat_id):
         return
 
-    g["phase"] = "discussion"
     g["day"] += 1
-    await bot.send_message(
-        chat_id,
-        f"💬 Час обговорення — {DISCUSSION_SECONDS} секунд. Груповий чат відкритий для всіх.",
-    )
-    await asyncio.sleep(DISCUSSION_SECONDS)
-    g = games.get(chat_id)
-    if g and g["phase"] == "discussion":
-        await open_vote(chat_id)
+    await open_vote(chat_id)
 
 
 # ======================== DAY VOTING ========================
@@ -614,7 +635,7 @@ async def finish_day_vote(chat_id):
         f"📣 Кандидат на вигнання: {candidate['name']}\n"
         "🗳️ Чи потрібно вигнати цього гравця?\n"
         "👍 Так: 0   |   👎 Ні: 0\n"
-        "⏱️ Голосування триває до 10 секунд або до голосу всіх учасників."
+        "⏱️ Голосування триває до 30 секунд або до голосу всіх учасників."
     )
     msg = await bot.send_message(
         chat_id,
@@ -666,7 +687,7 @@ async def update_referendum_message(chat_id):
         f"👍 За вигнання: {yes}\n"
         f"👎 Проти вигнання: {no}\n"
         f"👥 Проголосувало: {voted}/{total}\n"
-        "⏱️ Максимальна тривалість — 10 секунд."
+        "⏱️ Максимальна тривалість — 30 секунд."
     )
     with suppress(TelegramBadRequest):
         await bot.edit_message_text(
@@ -689,7 +710,7 @@ async def maybe_finish_referendum(chat_id):
 
 
 async def referendum_timer(chat_id):
-    await asyncio.sleep(10)
+    await asyncio.sleep(30)
     await finish_referendum(chat_id)
 
 
